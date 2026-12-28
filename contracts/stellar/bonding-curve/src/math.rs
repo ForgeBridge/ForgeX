@@ -146,6 +146,7 @@ mod tests {
     /// - Virtual XLM reserve: 2,000 XLM (20_000_000_000 stroops)
     /// - Virtual token reserve: 1,000,000,000 tokens (10_000_000_000_000_000 base units)
     /// - Curve supply: 800,000,000 tokens (8_000_000_000_000_000 base units)
+    ///
     /// Selling 100% of curve supply raises 8,000 XLM and moves price 25x (0.000002 -> 0.00005 XLM).
     fn default_params() -> CurveParams {
         CurveParams {
