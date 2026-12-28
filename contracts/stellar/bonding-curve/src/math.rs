@@ -54,7 +54,10 @@ pub fn current_reserves(params: &CurveParams, reserve: i128, tokens_sold: i128) 
     if reserve < 0 || tokens_sold < 0 || tokens_sold > params.curve_supply {
         panic!("bonding curve: invalid reserve or supply state");
     }
-    let x = need(params.virtual_xlm_reserve.checked_add(reserve), "virtual xlm");
+    let x = need(
+        params.virtual_xlm_reserve.checked_add(reserve),
+        "virtual xlm",
+    );
     let y = need(
         params.virtual_token_reserve.checked_sub(tokens_sold),
         "virtual token",

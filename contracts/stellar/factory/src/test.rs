@@ -9,7 +9,8 @@ use crate::factory::{
 /// Real WASM blobs, built via `./scripts/build-contracts.sh`. The factory
 /// deploys these in `create_token`, so the tests exercise genuine
 /// cross-contract deployment (token constructor + curve initialization).
-const TOKEN_WASM: &[u8] = include_bytes!("../../../../target/wasm32v1-none/release/forgex_token.wasm");
+const TOKEN_WASM: &[u8] =
+    include_bytes!("../../../../target/wasm32v1-none/release/forgex_token.wasm");
 const CURVE_WASM: &[u8] =
     include_bytes!("../../../../target/wasm32v1-none/release/forgex_bonding_curve.wasm");
 
@@ -360,7 +361,8 @@ fn test_create_token_rejects_invalid_curve_params() {
     );
 
     let mut supply_ge_virtual = base();
-    supply_ge_virtual.curve_params.curve_supply = supply_ge_virtual.curve_params.virtual_token_reserve;
+    supply_ge_virtual.curve_params.curve_supply =
+        supply_ge_virtual.curve_params.virtual_token_reserve;
     assert_eq!(
         client
             .try_create_token(&admin, &supply_ge_virtual)
@@ -899,7 +901,11 @@ fn test_defect_token_admin_is_curve_not_creator() {
     let mint_res = env.try_invoke_contract::<i128, soroban_sdk::Error>(
         &token_id,
         &Symbol::new(&env, "mint"),
-        soroban_sdk::vec![&env, creator.clone().into_val(&env), 1_000i128.into_val(&env)],
+        soroban_sdk::vec![
+            &env,
+            creator.clone().into_val(&env),
+            1_000i128.into_val(&env)
+        ],
     );
     assert!(mint_res.is_err(), "creator must not be able to mint");
 

@@ -230,7 +230,8 @@ fn test_random_multi_user_trades_keep_invariants_and_everyone_can_exit() {
             let bal = h.token.balance_of(user);
             let remaining_cap = h.curve.get_cap() - h.curve.get_tokens_sold();
 
-            let do_sell = bal > 10_000 * SCALE && (next_u64() % 2 == 0 || remaining_cap < 5_000_000 * SCALE);
+            let do_sell =
+                bal > 10_000 * SCALE && (next_u64() % 2 == 0 || remaining_cap < 5_000_000 * SCALE);
             if do_sell {
                 let frac = ((next_u64() % 90) + 10) as i128; // 10%..99% of user balance
                 let sell_amt = (bal * frac) / 100;
@@ -409,7 +410,10 @@ fn test_buy_rejects_non_positive_amounts() {
     let buyer = generate_address(&env);
     fund_trader(&h, &buyer, 1_000 * SCALE);
 
-    assert!(h.curve.try_buy(&buyer, &0i128, &i128::MAX, &u64::MAX).is_err());
+    assert!(h
+        .curve
+        .try_buy(&buyer, &0i128, &i128::MAX, &u64::MAX)
+        .is_err());
     assert!(h
         .curve
         .try_buy(&buyer, &(-10i128), &i128::MAX, &u64::MAX)
@@ -459,7 +463,12 @@ fn test_expired_deadline_and_slippage_fail_with_no_state_change() {
     let (q_pay, q_sell_fee) = h.curve.quote_sell(&(amount / 2));
     assert!(h
         .curve
-        .try_sell(&trader, &(amount / 2), &(q_pay - q_sell_fee + 1), &2_000_000)
+        .try_sell(
+            &trader,
+            &(amount / 2),
+            &(q_pay - q_sell_fee + 1),
+            &2_000_000
+        )
         .is_err());
 
     // Verify EVERY state field is completely unchanged.
@@ -479,7 +488,10 @@ fn test_sell_rejects_invalid_and_zero_payout_amounts() {
     let seller = generate_address(&env);
     fund_trader(&h, &seller, 1_000 * SCALE);
 
-    assert!(h.curve.try_sell(&seller, &0i128, &0i128, &u64::MAX).is_err());
+    assert!(h
+        .curve
+        .try_sell(&seller, &0i128, &0i128, &u64::MAX)
+        .is_err());
     assert!(h
         .curve
         .try_sell(&seller, &(-10i128), &0i128, &u64::MAX)
@@ -491,7 +503,10 @@ fn test_sell_rejects_invalid_and_zero_payout_amounts() {
 
     let paid = h.curve.buy(&seller, &1i128, &i128::MAX, &u64::MAX);
     assert_eq!(paid, 1);
-    assert!(h.curve.try_sell(&seller, &1i128, &0i128, &u64::MAX).is_err());
+    assert!(h
+        .curve
+        .try_sell(&seller, &1i128, &0i128, &u64::MAX)
+        .is_err());
     assert_eq!(h.token.balance_of(&seller), 1);
 }
 
@@ -619,9 +634,13 @@ fn test_defect_initialize_cannot_be_reinitialized() {
     let attacker = generate_address(&env);
     let fake_token = generate_address(&env);
     let fake_asset = generate_address(&env);
-    let result = h
-        .curve
-        .try_initialize(&fake_token, &fake_asset, &default_params(), &attacker, &0i128);
+    let result = h.curve.try_initialize(
+        &fake_token,
+        &fake_asset,
+        &default_params(),
+        &attacker,
+        &0i128,
+    );
     assert!(result.is_err());
 
     let after = h.curve.get_curve_info();
