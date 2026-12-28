@@ -1,8 +1,8 @@
-import { scValToNative, xdr } from '@stellar/stellar-sdk'
+import { SorobanRpc, scValToNative, xdr } from '@stellar/stellar-sdk'
 
-import type { InvokeOptions, ReadOptions, SorobanClient } from '../client'
-import { address, i128, u64, vec } from '../abi'
-import type { CurveInfo, CurveParams } from '../types/curve'
+import type { InvokeOptions, InvokeResult, ReadOptions, SorobanClient } from '../client'
+import { address, i128, structVal, u64 } from '../abi'
+import type { CurveInfo, CurveParams, TradeResult } from '../types/curve'
 
 export class BondingCurveClient {
   constructor(
@@ -12,15 +12,25 @@ export class BondingCurveClient {
 
   async initialize(
     tokenId: string,
+    reserveAsset: string,
     curveParams: CurveParams,
     admin: string,
+    feeRate: string,
     options: InvokeOptions,
-  ): Promise<void> {
-    await this.invoke(
+  ): Promise<InvokeResult> {
+    const result = await this.invoke(
       'initialize',
-      [address(tokenId), this.encodeCurveParams(curveParams), address(admin)],
+      [
+        address(tokenId),
+        address(reserveAsset),
+        this.encodeCurveParams(curveParams),
+        address(admin),
+        i128(feeRate),
+      ],
       options,
     )
+    this.assertSuccess(result, 'initialize')
+    return result
   }
 
   async buy(
@@ -29,13 +39,17 @@ export class BondingCurveClient {
     maxCost: string,
     deadline: number | bigint,
     options: InvokeOptions,
-  ): Promise<string> {
+  ): Promise<TradeResult> {
     const result = await this.invoke(
       'buy',
       [address(buyer), i128(amountOut), i128(maxCost), u64(deadline)],
       options,
     )
-    return this.retvalAmount(result.retval)
+    this.assertSuccess(result, 'buy')
+    return {
+      amount: this.retvalAmount(result.retval),
+      hash: result.hash,
+    }
   }
 
   async sell(
@@ -44,13 +58,55 @@ export class BondingCurveClient {
     minPayout: string,
     deadline: number | bigint,
     options: InvokeOptions,
-  ): Promise<string> {
+  ): Promise<TradeResult> {
     const result = await this.invoke(
       'sell',
       [address(seller), i128(amountIn), i128(minPayout), u64(deadline)],
       options,
     )
-    return this.retvalAmount(result.retval)
+    this.assertSuccess(result, 'sell')
+    return {
+      amount: this.retvalAmount(result.retval),
+      hash: result.hash,
+    }
+  }
+
+  async withdrawFees(recipient: string, options: InvokeOptions): Promise<TradeResult> {
+    const result = await this.invoke('withdraw_fees', [address(recipient)], options)
+    this.assertSuccess(result, 'withdraw_fees')
+    return {
+      amount: this.retvalAmount(result.retval),
+      hash: result.hash,
+    }
+  }
+
+  async quoteBuy(
+    amountOut: string,
+    options: ReadOptions = {},
+  ): Promise<{ cost: string; fee: string }> {
+    const retval = await this.read('quote_buy', [i128(amountOut)], options)
+    const native = retval ? (scValToNative(retval) as unknown[]) : ['0', '0']
+    return {
+      cost: String(native[0] ?? '0'),
+      fee: String(native[1] ?? '0'),
+    }
+  }
+
+  async quoteSell(
+    amountIn: string,
+    options: ReadOptions = {},
+  ): Promise<{ payout: string; fee: string }> {
+    const retval = await this.read('quote_sell', [i128(amountIn)], options)
+    const native = retval ? (scValToNative(retval) as unknown[]) : ['0', '0']
+    return {
+      payout: String(native[0] ?? '0'),
+      fee: String(native[1] ?? '0'),
+    }
+  }
+
+  async getReserveAsset(options: ReadOptions = {}): Promise<string> {
+    const retval = await this.read('get_reserve_asset', [], options)
+    return retval ? String(scValToNative(retval)) : ''
   }
 
   async getPrice(options: ReadOptions = {}): Promise<string> {
@@ -73,9 +129,19 @@ export class BondingCurveClient {
     return this.retvalAmount(retval)
   }
 
+  async getFeeRate(options: ReadOptions = {}): Promise<string> {
+    const retval = await this.read('get_fee_rate', [], options)
+    return this.retvalAmount(retval)
+  }
+
+  async getAdminFees(options: ReadOptions = {}): Promise<string> {
+    const retval = await this.read('get_admin_fees', [], options)
+    return this.retvalAmount(retval)
+  }
+
   async getCurveInfo(options: ReadOptions = {}): Promise<CurveInfo> {
     const retval = await this.read('get_curve_info', [], options)
-    return retval ? this.decodeCurveInfo(scValToNative(retval) as unknown[]) : this.emptyCurveInfo()
+    return retval ? this.decodeCurveInfo(scValToNative(retval)) : this.emptyCurveInfo()
   }
 
   getContractId(): string {
@@ -83,39 +149,65 @@ export class BondingCurveClient {
   }
 
   private encodeCurveParams(params: CurveParams): xdr.ScVal {
-    return vec([
-      i128(params.initial_price),
-      i128(params.steepness),
-      i128(params.reserve_target),
-    ])
+    return structVal({
+      virtual_xlm_reserve: i128(params.virtual_xlm_reserve),
+      virtual_token_reserve: i128(params.virtual_token_reserve),
+      curve_supply: i128(params.curve_supply),
+    })
   }
 
-  private decodeCurveInfo(native: unknown[]): CurveInfo {
-    const params = native[1] as unknown[]
-    return {
-      token_id: String(native[0]),
-      params: {
-        initial_price: String(params[0]),
-        steepness: String(params[1]),
-        reserve_target: String(params[2]),
-      },
-      reserve: String(native[2]),
-      tokens_sold: String(native[3]),
-      price: String(native[4]),
-      market_cap: String(native[5]),
-      admin: String(native[6]),
+  private decodeCurveInfo(native: unknown): CurveInfo {
+    if (native && typeof native === 'object' && !Array.isArray(native)) {
+      const rec = native as Record<string, unknown>
+      const p = (rec.params ?? {}) as Record<string, unknown>
+      return {
+        token_id: String(rec.token_id ?? ''),
+        reserve_asset: String(rec.reserve_asset ?? ''),
+        params: {
+          virtual_xlm_reserve: String(p.virtual_xlm_reserve ?? '0'),
+          virtual_token_reserve: String(p.virtual_token_reserve ?? '0'),
+          curve_supply: String(p.curve_supply ?? '0'),
+        },
+        reserve: String(rec.reserve ?? '0'),
+        tokens_sold: String(rec.tokens_sold ?? '0'),
+        price: String(rec.price ?? '0'),
+        market_cap: String(rec.market_cap ?? '0'),
+        admin: String(rec.admin ?? ''),
+        fee_rate: String(rec.fee_rate ?? '0'),
+        cap: String(rec.cap ?? '0'),
+        graduated: Boolean(rec.graduated),
+        admin_fees: String(rec.admin_fees ?? '0'),
+      }
     }
+    return this.emptyCurveInfo()
   }
 
   private emptyCurveInfo(): CurveInfo {
     return {
       token_id: '',
-      params: { initial_price: '0', steepness: '0', reserve_target: '0' },
+      reserve_asset: '',
+      params: {
+        virtual_xlm_reserve: '0',
+        virtual_token_reserve: '0',
+        curve_supply: '0',
+      },
       reserve: '0',
       tokens_sold: '0',
       price: '0',
       market_cap: '0',
       admin: '',
+      fee_rate: '0',
+      cap: '0',
+      graduated: false,
+      admin_fees: '0',
+    }
+  }
+
+  private assertSuccess(result: InvokeResult, method: string): void {
+    if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(
+        `Transaction failed (${method}): ${result.error || 'unknown error'} (tx: ${result.hash})`,
+      )
     }
   }
 
@@ -138,7 +230,7 @@ export class BondingCurveClient {
     method: string,
     args: xdr.ScVal[],
     options: InvokeOptions,
-  ): Promise<{ retval?: xdr.ScVal }> {
+  ): Promise<InvokeResult> {
     return this.client.invoke(this.contractId, method, args, options)
   }
 }

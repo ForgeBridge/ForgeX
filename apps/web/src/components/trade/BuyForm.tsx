@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button } from '../ui/Button'
 import { Input } from '../ui/Input'
 import { useWalletStore } from '../../hooks/useWallet'
@@ -8,6 +8,7 @@ import { useSoroban } from '../../hooks/useSoroban'
 import { useTradeStore } from '../../hooks/useBondingCurve'
 import { useToastStore } from '../../hooks/useToast'
 import { parseTokenAmount } from '@forgex/sdk'
+import { STROOPS_PER_XLM } from '../../lib/constants'
 import { sanitizeNumericInput, validateTradeAmount } from '../../lib/inputGuards'
 import { QuotePreview } from './QuotePreview'
 import { TransactionConfirmationModal, OrderDetails } from './TransactionConfirmationModal'
@@ -17,14 +18,14 @@ export interface BuyFormProps {
   tokenSymbol?: string
   tokenDecimals?: number
   tokenPrice?: string
-  onSuccess?: (result: { amount: string; txHash?: string }) => void
+  onSuccess?: (result: { amount: string; txHash: string }) => void
 }
 
 export function BuyForm({
-  curveContractId = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM',
+  curveContractId,
   tokenSymbol = 'TOKEN',
   tokenDecimals = 7,
-  tokenPrice = '0.0001',
+  tokenPrice = '0',
   onSuccess,
 }: BuyFormProps) {
   const [amount, setAmount] = useState('')
@@ -32,26 +33,66 @@ export function BuyForm({
   const [showConfirmModal, setShowConfirmModal] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const [lastTxHash, setLastTxHash] = useState<string | null>(null)
+  const [liveQuote, setLiveQuote] = useState<{ costStroops: bigint; feeStroops: bigint } | null>(
+    null,
+  )
 
-  const { isConnected, address, balance, connect, network, signTransaction } = useWalletStore()
+  const { isConnected, address, balance, connect, network, signTransaction, fetchBalance } =
+    useWalletStore()
   const { addToast, updateToast } = useToastStore()
   const soroban = useSoroban()
   const slippage = useTradeStore((state) => state.slippage)
   const triggerRefresh = useTradeStore((state) => state.triggerRefresh)
 
-  const numAmount = parseFloat(amount) || 0
-  const unitPrice = parseFloat(tokenPrice) || 0.0001
-  const grossCost = numAmount * unitPrice
-  const maxCost = grossCost * (1 + slippage / 100)
+  // Query live on-chain quote whenever amount changes.
+  useEffect(() => {
+    const trimmed = amount.trim()
+    if (!curveContractId || !trimmed || Number.parseFloat(trimmed) <= 0) {
+      setLiveQuote(null)
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const baseUnits = parseTokenAmount(trimmed, tokenDecimals).toString()
+        if (BigInt(baseUnits) <= 0n) return
+        const q = await soroban.bondingCurve(curveContractId).quoteBuy(baseUnits)
+        if (!cancelled) {
+          setLiveQuote({
+            costStroops: BigInt(q.cost),
+            feeStroops: BigInt(q.fee),
+          })
+        }
+      } catch {
+        if (!cancelled) setLiveQuote(null)
+      }
+    }, 200)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [amount, curveContractId, soroban, tokenDecimals])
+
+  const numAmount = Number.parseFloat(amount) || 0
+  const unitPrice = Number.parseFloat(tokenPrice) || 0
+  const estimatedCostXlm = liveQuote
+    ? Number(liveQuote.costStroops) / STROOPS_PER_XLM
+    : numAmount * unitPrice
+  const estimatedFeeXlm = liveQuote
+    ? Number(liveQuote.feeStroops) / STROOPS_PER_XLM
+    : estimatedCostXlm * 0.01
+  const totalOwedXlm = estimatedCostXlm + estimatedFeeXlm
+  const maxCostXlm = totalOwedXlm * (1 + slippage / 100)
 
   const orderDetails: OrderDetails | null = address
     ? {
         type: 'buy',
         tokenSymbol,
         tokenAmount: amount,
-        estimatedCostOrPayout: grossCost.toFixed(4),
-        minReceivedOrMaxCost: maxCost.toFixed(4),
-        fee: (grossCost * 0.01 + 0.01).toFixed(4),
+        estimatedCostOrPayout: estimatedCostXlm.toFixed(6),
+        minReceivedOrMaxCost: maxCostXlm.toFixed(6),
+        fee: estimatedFeeXlm.toFixed(6),
         slippagePercent: slippage,
         accountAddress: address,
       }
@@ -73,6 +114,11 @@ export function BuyForm({
       return
     }
 
+    if (!curveContractId) {
+      setError('Curve contract address is missing for this token')
+      return
+    }
+
     const validation = validateTradeAmount(amount, {
       maxDecimals: tokenDecimals,
       tokenSymbol,
@@ -84,10 +130,10 @@ export function BuyForm({
     }
 
     if (balance !== null) {
-      const balanceNum = parseFloat(balance)
-      if (!isNaN(balanceNum) && maxCost > balanceNum) {
+      const balanceNum = Number.parseFloat(balance)
+      if (!Number.isNaN(balanceNum) && maxCostXlm > balanceNum) {
         setError(
-          `Insufficient XLM (need ${maxCost.toFixed(2)}, have ${balanceNum})`
+          `Insufficient XLM (need ~${maxCostXlm.toFixed(4)} XLM, have ${balanceNum} XLM)`,
         )
         return
       }
@@ -97,64 +143,69 @@ export function BuyForm({
   }
 
   const handleExecuteBuy = async () => {
-    if (!address) return
-    setIsSubmitting(true)
+    if (!address || !curveContractId) return
+    if (!signTransaction) {
+      setError('Wallet signer is not available. Reconnect Freighter and try again.')
+      setShowConfirmModal(false)
+      return
+    }
 
+    setIsSubmitting(true)
+    const trimmed = amount.trim()
     const pendingToastId = addToast({
       type: 'pending',
       title: 'Submitting Buy Order',
-      message: `Purchasing ${amount} ${tokenSymbol}...`,
+      message: `Purchasing ${trimmed} ${tokenSymbol} on Stellar ${network}...`,
     })
 
     try {
-      const trimmed = amount.trim()
       const amountInBaseUnits = parseTokenAmount(trimmed, tokenDecimals).toString()
-      const maxCostWithSlippage = (maxCost * (1 + slippage / 100)).toFixed(0)
-      const deadline = Math.floor(Date.now() / 1000) + 3600
+      const curveClient = soroban.bondingCurve(curveContractId)
 
-      try {
-        const curveClient = soroban.bondingCurve(curveContractId)
-        await curveClient.buy(address, amountInBaseUnits, maxCostWithSlippage, deadline, {
+      // Refresh exact on-chain quote right before building the transaction.
+      const quote = await curveClient.quoteBuy(amountInBaseUnits)
+      const owedStroops = BigInt(quote.cost) + BigInt(quote.fee)
+      const slippageBps = BigInt(Math.max(0, Math.round(slippage * 100)))
+      const maxCostStroops =
+        owedStroops + (owedStroops * slippageBps + 9_999n) / 10_000n
+      const deadline = Math.floor(Date.now() / 1000) + 600
+
+      const result = await curveClient.buy(
+        address,
+        amountInBaseUnits,
+        maxCostStroops.toString(),
+        deadline,
+        {
           sourceAccount: address,
-          signers: signTransaction
-            ? [signTransaction]
-            : [],
-        })
-      } catch (err: any) {
-        if (
-          err.message?.includes('not yet wired') ||
-          err.message?.includes('Unsupported address') ||
-          !curveContractId
-        ) {
-          // Handled simulation
-        } else {
-          throw err
-        }
-      }
+          signers: [signTransaction],
+        },
+      )
 
-      const txHash = 'simulated_buy_tx'
+      const explorerUrl = `https://stellar.expert/explorer/${network}/tx/${result.hash}`
       updateToast(pendingToastId, {
         type: 'success',
-        title: 'Trade Confirmed',
-        message: `Purchased ${trimmed} ${tokenSymbol}!`,
-        txHash,
-        explorerUrl: `https://stellar.expert/explorer/${network}/contract/${curveContractId}`,
-        durationMs: 5000,
+        title: 'Buy Confirmed On-Chain',
+        message: `Purchased ${trimmed} ${tokenSymbol}`,
+        txHash: result.hash,
+        explorerUrl,
+        durationMs: 7000,
       })
 
-      setSuccessMessage(`Successfully purchased ${trimmed} ${tokenSymbol}!`)
+      setLastTxHash(result.hash)
+      setSuccessMessage(`Purchased ${trimmed} ${tokenSymbol} on-chain.`)
       setAmount('')
+      setLiveQuote(null)
       setShowConfirmModal(false)
       triggerRefresh()
-      onSuccess?.({ amount: trimmed, txHash })
+      fetchBalance()
+      onSuccess?.({ amount: trimmed, txHash: result.hash })
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Failed to execute buy'
+      const msg = err instanceof Error ? err.message : 'Failed to execute buy'
       updateToast(pendingToastId, {
         type: 'error',
         title: 'Transaction Failed',
         message: msg,
-        durationMs: 6000,
+        durationMs: 7000,
       })
       setError(msg)
       setShowConfirmModal(false)
@@ -169,7 +220,7 @@ export function BuyForm({
         {error && (
           <div
             role="alert"
-            className="bg-destructive/10 border border-destructive/20 text-destructive p-2.5 rounded-md text-xs"
+            className="bg-destructive/10 border border-destructive/20 text-destructive p-2.5 rounded-md text-xs break-words"
           >
             {error}
           </div>
@@ -178,9 +229,19 @@ export function BuyForm({
         {successMessage && (
           <div
             role="status"
-            className="bg-success/10 border border-success/20 text-success p-2.5 rounded-md text-xs"
+            className="bg-success/10 border border-success/20 text-success p-2.5 rounded-md text-xs space-y-1"
           >
-            {successMessage}
+            <div>{successMessage}</div>
+            {lastTxHash && (
+              <a
+                href={`https://stellar.expert/explorer/${network}/tx/${lastTxHash}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-mono block truncate"
+              >
+                View tx on StellarExpert ↗
+              </a>
+            )}
           </div>
         )}
 
@@ -196,27 +257,31 @@ export function BuyForm({
         />
 
         <div className="text-xs text-muted-foreground flex justify-between">
-          <span>Price per token:</span>
+          <span>Spot price:</span>
           <span className="font-mono text-foreground">{tokenPrice} XLM</span>
         </div>
 
         <QuotePreview
           type="buy"
           tokenAmount={amount}
-          tokenPrice={tokenPrice}
+          tokenPrice={
+            liveQuote && numAmount > 0
+              ? (estimatedCostXlm / numAmount).toFixed(7)
+              : tokenPrice
+          }
           tokenSymbol={tokenSymbol}
           slippagePercent={slippage}
         />
 
         {!isConnected ? (
           <Button type="button" className="w-full" onClick={connect}>
-            Connect Wallet to Buy
+            Connect Freighter to Buy
           </Button>
         ) : (
           <Button
             type="submit"
             className="w-full bg-success text-white hover:bg-success/90"
-            disabled={isSubmitting || !amount || parseFloat(amount) <= 0}
+            disabled={isSubmitting || !amount || Number.parseFloat(amount) <= 0}
           >
             Buy {tokenSymbol}
           </Button>

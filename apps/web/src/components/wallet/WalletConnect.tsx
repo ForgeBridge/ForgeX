@@ -1,7 +1,6 @@
 'use client'
 
 import { useState } from 'react'
-import Link from 'next/link'
 import { useWalletStore } from '../../hooks/useWallet'
 import { truncateAddress } from '../../lib/format'
 import { Button } from '../ui/Button'
@@ -10,11 +9,14 @@ export function WalletConnect() {
   const {
     address,
     balance,
+    network,
     isConnected,
     isConnecting,
+    isFunding,
     error,
     connect,
     disconnect,
+    fundTestnet,
     clearError,
   } = useWalletStore()
 
@@ -32,16 +34,30 @@ export function WalletConnect() {
   }
 
   if (isConnected && address) {
+    const isUnfundedTestnet =
+      network === 'testnet' && (balance === '0' || balance === '0.00')
+
     return (
       <div className="flex items-center gap-2">
-        <div
-          aria-label="Wallet balance"
-          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-muted border border-border text-xs font-mono text-foreground"
-        >
-          <span className="font-semibold">
-            {balance !== null ? `${balance} XLM` : '...'}
-          </span>
-        </div>
+        {isUnfundedTestnet ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={fundTestnet}
+            disabled={isFunding}
+          >
+            {isFunding ? 'Funding...' : 'Fund Testnet XLM'}
+          </Button>
+        ) : (
+          <div
+            aria-label="Wallet balance"
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-muted border border-border text-xs font-mono text-foreground"
+          >
+            <span className="font-semibold">
+              {balance !== null ? `${balance} XLM` : '...'}
+            </span>
+          </div>
+        )}
 
         <div className="flex items-center gap-1 bg-muted px-2 py-1 rounded-md border border-border text-xs font-mono">
           <span className="text-muted-foreground">
@@ -92,11 +108,9 @@ export function WalletConnect() {
           {error}
         </span>
       )}
-      <Link href="/auth">
-        <Button size="sm" onClick={connect} disabled={isConnecting}>
-          {isConnecting ? 'Connecting...' : 'Connect'}
-        </Button>
-      </Link>
+      <Button size="sm" onClick={connect} disabled={isConnecting}>
+        {isConnecting ? 'Connecting...' : 'Connect'}
+      </Button>
     </div>
   )
 }

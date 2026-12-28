@@ -13,13 +13,25 @@ const TOKEN_WASM: &[u8] = include_bytes!("../../../../target/wasm32v1-none/relea
 const CURVE_WASM: &[u8] =
     include_bytes!("../../../../target/wasm32v1-none/release/forgex_bonding_curve.wasm");
 
-fn deploy_factory<'a>(env: &'a Env, admin: &Address) -> (Address, FactoryContractClient<'a>) {
+const SCALE: i128 = 10_000_000;
+
+fn deploy_factory_with_asset<'a>(
+    env: &'a Env,
+    admin: &Address,
+    reserve_asset: &Address,
+) -> (Address, FactoryContractClient<'a>) {
     let contract_id: Address = env.register(FactoryContract, ());
     let token_wasm = env.deployer().upload_contract_wasm(TOKEN_WASM);
     let curve_wasm = env.deployer().upload_contract_wasm(CURVE_WASM);
     let client = FactoryContractClient::new(env, &contract_id);
-    client.initialize(admin, &token_wasm, &curve_wasm);
+    client.initialize(admin, &token_wasm, &curve_wasm, reserve_asset);
     (contract_id, client)
+}
+
+fn deploy_factory<'a>(env: &'a Env, admin: &Address) -> (Address, FactoryContractClient<'a>) {
+    let xlm_admin = generate_address(env);
+    let xlm_sac = env.register_stellar_asset_contract_v2(xlm_admin);
+    deploy_factory_with_asset(env, admin, &xlm_sac.address())
 }
 
 fn generate_address(env: &Env) -> Address {
@@ -38,14 +50,15 @@ fn make_params(env: &Env, name: &str, symbol: &str) -> CreateTokenParams {
         name: String::from_str(env, name),
         symbol: String::from_str(env, symbol),
         decimals: 7u32,
-        max_supply: 10_000_000_000_000_000i128,
+        max_supply: 1_000_000_000 * SCALE,
         image_uri: String::from_str(env, ""),
         description: String::from_str(env, ""),
         curve_params: CurveParams {
-            initial_price: 100i128,
-            steepness: 1i128,
-            reserve_target: 5_000_000_000_000i128,
+            virtual_xlm_reserve: 2_000 * SCALE,
+            virtual_token_reserve: 1_000_000_000 * SCALE,
+            curve_supply: 800_000_000 * SCALE,
         },
+        fee_rate: 100, // 1% max fee
     }
 }
 
@@ -114,13 +127,13 @@ fn test_create_token_initializes_deployed_contracts() {
     assert_eq!(symbol, String::from_str(&env, "LIVE"));
 
     // The curve was initialized for the new token with the forged params:
-    // price at zero supply equals the initial price.
+    // initial price = 2,000 XLM / 1,000,000,000 tokens = 20 stroops per whole token.
     let price: i128 = env.invoke_contract(
         &curve_id,
         &Symbol::new(&env, "get_price"),
         soroban_sdk::vec![&env],
     );
-    assert_eq!(price, 100);
+    assert_eq!(price, 20);
 }
 
 #[test]
@@ -316,41 +329,61 @@ fn test_create_token_rejects_invalid_curve_params() {
 
     let base = || make_params(&env, "T", "T");
 
-    let mut zero_price = base();
-    zero_price.curve_params.initial_price = 0;
+    let mut zero_xlm = base();
+    zero_xlm.curve_params.virtual_xlm_reserve = 0;
     assert_eq!(
         client
-            .try_create_token(&admin, &zero_price)
+            .try_create_token(&admin, &zero_xlm)
             .unwrap_err()
             .unwrap(),
         ContractError::InvalidCurveParams
     );
 
-    let mut negative_price = base();
-    negative_price.curve_params.initial_price = -1;
+    let mut negative_xlm = base();
+    negative_xlm.curve_params.virtual_xlm_reserve = -1;
     assert_eq!(
         client
-            .try_create_token(&admin, &negative_price)
+            .try_create_token(&admin, &negative_xlm)
             .unwrap_err()
             .unwrap(),
         ContractError::InvalidCurveParams
     );
 
-    let mut zero_steepness = base();
-    zero_steepness.curve_params.steepness = 0;
+    let mut zero_supply = base();
+    zero_supply.curve_params.curve_supply = 0;
     assert_eq!(
         client
-            .try_create_token(&admin, &zero_steepness)
+            .try_create_token(&admin, &zero_supply)
             .unwrap_err()
             .unwrap(),
         ContractError::InvalidCurveParams
     );
 
-    let mut negative_reserve = base();
-    negative_reserve.curve_params.reserve_target = -1;
+    let mut supply_ge_virtual = base();
+    supply_ge_virtual.curve_params.curve_supply = supply_ge_virtual.curve_params.virtual_token_reserve;
     assert_eq!(
         client
-            .try_create_token(&admin, &negative_reserve)
+            .try_create_token(&admin, &supply_ge_virtual)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::InvalidCurveParams
+    );
+
+    let mut fee_above_cap = base();
+    fee_above_cap.fee_rate = 101;
+    assert_eq!(
+        client
+            .try_create_token(&admin, &fee_above_cap)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::InvalidCurveParams
+    );
+
+    let mut negative_fee = base();
+    negative_fee.fee_rate = -1;
+    assert_eq!(
+        client
+            .try_create_token(&admin, &negative_fee)
             .unwrap_err()
             .unwrap(),
         ContractError::InvalidCurveParams
@@ -602,11 +635,12 @@ fn test_initialize_rejects_reinitialization() {
     let admin = generate_address(&env);
     let (_id, client) = deploy_factory(&env, &admin);
     let other = generate_address(&env);
+    let other_asset = generate_address(&env);
     let token_wasm = env.deployer().upload_contract_wasm(TOKEN_WASM);
     let curve_wasm = env.deployer().upload_contract_wasm(CURVE_WASM);
     assert_eq!(
         client
-            .try_initialize(&other, &token_wasm, &curve_wasm)
+            .try_initialize(&other, &token_wasm, &curve_wasm, &other_asset)
             .unwrap_err()
             .unwrap(),
         ContractError::AlreadyInitialized
@@ -735,4 +769,169 @@ fn test_create_token_returns_token_not_found_for_missing_address() {
     let (_id, client) = deploy_factory(&env, &admin);
     let missing = client.try_get_token(&generate_address(&env));
     assert_eq!(missing.unwrap_err().unwrap(), ContractError::TokenNotFound);
+}
+
+// ---------------------------------------------------------------------------
+// Gate 0: Failing tests confirming cross-contract defects before fixing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_defect_buy_and_sell_move_real_xlm_and_tokens() {
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let creator = generate_address(&env);
+    let buyer = generate_address(&env);
+
+    // Register a real Stellar Asset Contract (simulating native XLM SAC) and fund buyer.
+    let xlm_admin = generate_address(&env);
+    let xlm_sac = env.register_stellar_asset_contract_v2(xlm_admin);
+    let xlm_id = xlm_sac.address();
+    let xlm_stellar = StellarAssetClient::new(&env, &xlm_id);
+    let xlm = TokenClient::new(&env, &xlm_id);
+    xlm_stellar.mint(&buyer, &(1_000 * SCALE));
+
+    let (_factory_id, factory) = deploy_factory_with_asset(&env, &admin, &xlm_id);
+    let (token_id, curve_id) = factory.create_token(&creator, &make_params(&env, "Real", "REAL"));
+
+    // Buy 10_000_000 whole tokens (10M * 1e7 base units) on the deployed curve.
+    let amount = 10_000_000 * SCALE;
+    let owed: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "buy"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            amount.into_val(&env),
+            i128::MAX.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert!(owed > 0);
+
+    // Buyer must actually receive minted tokens, and curve must actually receive XLM.
+    let buyer_tokens: i128 = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "balance_of"),
+        soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
+    );
+    let curve_xlm = xlm.balance(&curve_id);
+
+    assert_eq!(
+        buyer_tokens, amount,
+        "DEFECT: buy updated counters but minted 0 tokens to buyer"
+    );
+    assert_eq!(
+        curve_xlm, owed,
+        "DEFECT: buy updated counters but transferred 0 XLM to curve"
+    );
+
+    // Sell all tokens back: tokens are burned and XLM is returned to seller.
+    let net: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "sell"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            amount.into_val(&env),
+            0i128.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert!(net > 0);
+    assert!(net <= owed);
+    let buyer_tokens_after: i128 = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "balance_of"),
+        soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
+    );
+    assert_eq!(buyer_tokens_after, 0);
+}
+
+#[test]
+fn test_defect_token_admin_is_curve_not_creator() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let (_factory_id, factory) = deploy_factory(&env, &admin);
+    let creator = generate_address(&env);
+    let holder = generate_address(&env);
+
+    let (token_id, curve_id) =
+        factory.create_token(&creator, &make_params(&env, "RugCheck", "RUGC"));
+
+    // Query token metadata to check who is token admin.
+    #[soroban_sdk::contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    struct TokenMeta {
+        pub admin: Address,
+        pub name: String,
+        pub symbol: String,
+        pub decimals: u32,
+        pub max_supply: i128,
+    }
+
+    let meta: TokenMeta = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "metadata"),
+        soroban_sdk::vec![&env],
+    );
+
+    assert_eq!(
+        meta.admin, curve_id,
+        "DEFECT: token admin is creator ({:?}), not curve ({:?}) — creator can admin_transfer, pause, revoke, or upgrade",
+        meta.admin, curve_id
+    );
+
+    // Confirm with real MockAuth (no mock_all_auths) that creator cannot mint,
+    // seize, pause, or revoke on the factory-deployed token.
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "mint",
+            args: (creator.clone(), 1_000i128).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let mint_res = env.try_invoke_contract::<i128, soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "mint"),
+        soroban_sdk::vec![&env, creator.clone().into_val(&env), 1_000i128.into_val(&env)],
+    );
+    assert!(mint_res.is_err(), "creator must not be able to mint");
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "set_paused",
+            args: (true,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let pause_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "set_paused"),
+        soroban_sdk::vec![&env, true.into_val(&env)],
+    );
+    assert!(pause_res.is_err(), "creator must not be able to pause");
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "set_authorized",
+            args: (holder.clone(), false).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let freeze_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "set_authorized"),
+        soroban_sdk::vec![&env, holder.clone().into_val(&env), false.into_val(&env)],
+    );
+    assert!(freeze_res.is_err(), "creator must not be able to freeze");
 }

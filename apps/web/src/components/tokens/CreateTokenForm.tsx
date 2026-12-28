@@ -3,6 +3,7 @@
 import { useState, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
+import { parseTokenAmount } from '@forgex/sdk'
 import { Button } from '../ui/Button'
 import { Input } from '../ui/Input'
 import { useWalletStore } from '../../hooks/useWallet'
@@ -12,14 +13,15 @@ import { FACTORY_CONTRACT_ID, CURVE_DEFAULTS } from '../../lib/constants'
 
 const steps = [
   { id: 1, label: 'Token Info' },
-  { id: 2, label: 'Supply & Decimals' },
+  { id: 2, label: 'Supply & Fee' },
   { id: 3, label: 'Optional Details' },
   { id: 4, label: 'Review' },
 ]
 
 export function CreateTokenForm() {
   const router = useRouter()
-  const { isConnected, isConnecting, address, connect, network, signTransaction } = useWalletStore()
+  const { isConnected, isConnecting, address, connect, network, signTransaction } =
+    useWalletStore()
   const { addToast, updateToast } = useToastStore()
   const soroban = useSoroban()
 
@@ -28,6 +30,7 @@ export function CreateTokenForm() {
   const [symbol, setSymbol] = useState('')
   const [maxSupply, setMaxSupply] = useState('1000000000')
   const [decimals, setDecimals] = useState('7')
+  const [feeBps, setFeeBps] = useState(String(CURVE_DEFAULTS.feeRateBps))
   const [description, setDescription] = useState('')
   const [imageUri, setImageUri] = useState('')
   const [touched, setTouched] = useState<Record<string, boolean>>({})
@@ -36,14 +39,14 @@ export function CreateTokenForm() {
   const [createdResult, setCreatedResult] = useState<{
     tokenId: string
     curveId: string
-    simulated?: boolean
+    txHash: string
   } | null>(null)
 
   const errors = useMemo(() => {
     const errs: Record<string, string> = {}
     const trimmedName = name.trim()
     if (!trimmedName) errs.name = 'Token name is required'
-    else if (trimmedName.length > 60) errs.name = 'Max 60 characters'
+    else if (trimmedName.length > 32) errs.name = 'Max 32 characters'
 
     const trimmedSymbol = symbol.trim().toUpperCase()
     if (!trimmedSymbol) errs.symbol = 'Symbol is required'
@@ -52,22 +55,30 @@ export function CreateTokenForm() {
 
     const numSupply = Number(maxSupply.trim())
     if (!maxSupply.trim()) errs.maxSupply = 'Required'
-    else if (isNaN(numSupply) || !Number.isInteger(numSupply) || numSupply <= 0)
-      errs.maxSupply = 'Must be > 0'
+    else if (Number.isNaN(numSupply) || !Number.isInteger(numSupply) || numSupply < 800_000_000)
+      errs.maxSupply = 'Must be an integer >= 800,000,000 (curve supply)'
 
     const numDec = Number(decimals.trim())
     if (!decimals.trim()) errs.decimals = 'Required'
-    else if (isNaN(numDec) || numDec < 0 || numDec > 18)
-      errs.decimals = '0-18'
+    else if (Number.isNaN(numDec) || numDec !== 7)
+      errs.decimals = 'Must be 7 (matches XLM stroop precision)'
+
+    const numFee = Number(feeBps.trim())
+    if (Number.isNaN(numFee) || !Number.isInteger(numFee) || numFee < 0 || numFee > 100)
+      errs.feeBps = '0 to 100 bps (hard-capped at 1%)'
 
     if (description.length > 500) errs.description = 'Max 500 characters'
 
     const trimmedUri = imageUri.trim()
-    if (trimmedUri && !trimmedUri.startsWith('https://') && !trimmedUri.startsWith('ipfs://'))
+    if (
+      trimmedUri &&
+      !trimmedUri.startsWith('https://') &&
+      !trimmedUri.startsWith('ipfs://')
+    )
       errs.imageUri = 'Must start with https:// or ipfs://'
 
     return errs
-  }, [name, symbol, maxSupply, decimals, description, imageUri])
+  }, [name, symbol, maxSupply, decimals, feeBps, description, imageUri])
 
   const markTouched = (field: string) => {
     setTouched((prev) => ({ ...prev, [field]: true }))
@@ -75,7 +86,14 @@ export function CreateTokenForm() {
 
   const canProceed = (step: number) => {
     if (step === 1) return !errors.name && !errors.symbol && name.trim() && symbol.trim()
-    if (step === 2) return !errors.maxSupply && !errors.decimals && maxSupply.trim() && decimals.trim()
+    if (step === 2)
+      return (
+        !errors.maxSupply &&
+        !errors.decimals &&
+        !errors.feeBps &&
+        maxSupply.trim() &&
+        decimals.trim()
+      )
     return true
   }
 
@@ -84,67 +102,69 @@ export function CreateTokenForm() {
       await connect()
       return
     }
+    if (!signTransaction) {
+      setTxError('Wallet signer is not available. Connect Freighter and try again.')
+      return
+    }
+    if (!FACTORY_CONTRACT_ID) {
+      setTxError('Factory contract ID is not configured.')
+      return
+    }
 
     setTxError(null)
     setIsSubmitting(true)
 
+    const sym = symbol.trim().toUpperCase()
     const pendingToastId = addToast({
       type: 'pending',
-      title: 'Forging Token',
-      message: `Creating $${symbol.trim().toUpperCase()} on Soroban...`,
+      title: 'Forging Token On-Chain',
+      message: `Deploying $${sym} token and constant-product curve on Stellar ${network}...`,
     })
 
     try {
-      const factoryId = FACTORY_CONTRACT_ID || 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM'
+      const dec = parseInt(decimals, 10) || 7
+      const maxSupplyBaseUnits = parseTokenAmount(maxSupply.trim(), dec).toString()
       const params = {
         name: name.trim(),
-        symbol: symbol.trim().toUpperCase(),
-        decimals: parseInt(decimals, 10) || 7,
-        max_supply: maxSupply.trim(),
+        symbol: sym,
+        decimals: dec,
+        max_supply: maxSupplyBaseUnits,
         image_uri: imageUri.trim(),
         description: description.trim(),
         curve_params: {
-          initial_price: CURVE_DEFAULTS.initialPrice.toString(),
-          steepness: CURVE_DEFAULTS.steepness.toString(),
-          reserve_target: CURVE_DEFAULTS.reserveTarget.toString(),
+          virtual_xlm_reserve: CURVE_DEFAULTS.virtualXlmReserve.toString(),
+          virtual_token_reserve: CURVE_DEFAULTS.virtualTokenReserve.toString(),
+          curve_supply: CURVE_DEFAULTS.curveSupply.toString(),
         },
+        fee_rate: String(parseInt(feeBps, 10) || 0),
       }
 
-      const result = await soroban
-        .createToken(factoryId, address, params, {
-          sourceAccount: address,
-          signers: signTransaction
-            ? [signTransaction]
-            : [],
-        })
-        .catch((err) => {
-          if (err.message?.includes('not yet wired') || !FACTORY_CONTRACT_ID) {
-            // Simulated fallback for local dev without deployed contracts.
-            return {
-              tokenId: `C${Array.from({ length: 55 }, () => Math.floor(Math.random() * 36).toString(36).toUpperCase()).join('')}`,
-              curveId: `C${Array.from({ length: 55 }, () => Math.floor(Math.random() * 36).toString(36).toUpperCase()).join('')}`,
-              simulated: true,
-            }
-          }
-          throw err
-        })
+      const result = await soroban.createToken(FACTORY_CONTRACT_ID, address, params, {
+        sourceAccount: address,
+        signers: [signTransaction],
+      })
 
       updateToast(pendingToastId, {
         type: 'success',
-        title: 'Token Forged!',
-        message: `$${params.symbol} is now live.`,
-        explorerUrl: `https://stellar.expert/explorer/${network}/contract/${result.tokenId}`,
-        durationMs: 6000,
+        title: 'Token Forged On-Chain!',
+        message: `$${sym} deployed with curve as permanent token admin.`,
+        txHash: result.hash,
+        explorerUrl: `https://stellar.expert/explorer/${network}/tx/${result.hash}`,
+        durationMs: 7000,
       })
 
-      setCreatedResult(result)
+      setCreatedResult({
+        tokenId: result.tokenId,
+        curveId: result.curveId,
+        txHash: result.hash,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create token'
       updateToast(pendingToastId, {
         type: 'error',
         title: 'Creation Failed',
         message: msg,
-        durationMs: 6000,
+        durationMs: 7000,
       })
       setTxError(msg)
     } finally {
@@ -160,28 +180,70 @@ export function CreateTokenForm() {
         className="bg-card rounded-lg border border-success/30 p-8 text-center space-y-4"
       >
         <div className="w-12 h-12 bg-success/10 text-success rounded-full flex items-center justify-center mx-auto">
-          <svg aria-hidden="true" className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+          <svg
+            aria-hidden="true"
+            className="w-6 h-6"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth={1.5}
+          >
             <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
           </svg>
         </div>
-        <h3 className="text-lg font-semibold text-foreground">Token Created!</h3>
-        {createdResult.simulated && (
-          <p className="inline-block rounded border border-warning/40 bg-warning/10 px-2 py-1 text-xs font-medium text-warning">
-            Simulated result — no on-chain transaction was submitted.
-          </p>
-        )}
+        <h3 className="text-lg font-semibold text-foreground">Token Deployed On-Chain</h3>
         <p className="text-sm text-muted-foreground">
-          Your token is live on Stellar Soroban with a bonding curve.
+          The bonding curve is permanently set as the token admin. You cannot mint, seize,
+          pause, revoke, upgrade, or raise fees.
         </p>
-        <div className="bg-muted p-3 rounded-md text-xs font-mono break-all text-left space-y-1">
-          <div><span className="text-muted-foreground">Token:</span> {createdResult.tokenId}</div>
-          <div><span className="text-muted-foreground">Curve:</span> {createdResult.curveId}</div>
+        <div className="bg-muted p-3 rounded-md text-xs font-mono break-all text-left space-y-1.5">
+          <div>
+            <span className="text-muted-foreground">Token: </span>
+            <a
+              href={`https://stellar.expert/explorer/${network}/contract/${createdResult.tokenId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline text-primary"
+            >
+              {createdResult.tokenId}
+            </a>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Curve: </span>
+            <a
+              href={`https://stellar.expert/explorer/${network}/contract/${createdResult.curveId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline text-primary"
+            >
+              {createdResult.curveId}
+            </a>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Tx: </span>
+            <a
+              href={`https://stellar.expert/explorer/${network}/tx/${createdResult.txHash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline text-primary"
+            >
+              {createdResult.txHash}
+            </a>
+          </div>
         </div>
         <div className="flex justify-center gap-3 pt-2">
           <Button onClick={() => router.push(`/token/${createdResult.tokenId}`)}>
             View & Trade
           </Button>
-          <Button variant="secondary" onClick={() => { setCreatedResult(null); setName(''); setSymbol(''); setCurrentStep(1) }}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              setCreatedResult(null)
+              setName('')
+              setSymbol('')
+              setCurrentStep(1)
+            }}
+          >
             Create Another
           </Button>
         </div>
@@ -199,9 +261,7 @@ export function CreateTokenForm() {
               <div
                 aria-hidden="true"
                 className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-semibold shrink-0 transition-colors ${
-                  currentStep > step.id
-                    ? 'bg-primary text-primary-foreground'
-                    : currentStep === step.id
+                  currentStep >= step.id
                     ? 'bg-primary text-primary-foreground'
                     : 'bg-muted text-muted-foreground border border-border'
                 }`}
@@ -217,14 +277,21 @@ export function CreateTokenForm() {
               </span>
             </div>
             {i < steps.length - 1 && (
-              <div className={`h-px flex-1 ${currentStep > step.id ? 'bg-primary' : 'bg-border'}`} />
+              <div
+                className={`h-px flex-1 ${
+                  currentStep > step.id ? 'bg-primary' : 'bg-border'
+                }`}
+              />
             )}
           </div>
         ))}
       </div>
 
       {txError && (
-        <div role="alert" className="bg-destructive/10 border border-destructive/20 text-destructive p-3 rounded-md text-sm">
+        <div
+          role="alert"
+          className="bg-destructive/10 border border-destructive/20 text-destructive p-3 rounded-md text-sm break-words"
+        >
           {txError}
         </div>
       )}
@@ -242,11 +309,13 @@ export function CreateTokenForm() {
             <div className="space-y-4">
               <div>
                 <h3 className="text-sm font-semibold text-foreground">Token Identity</h3>
-                <p className="text-xs text-muted-foreground mt-1">Choose a name and ticker for your token.</p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  Choose a unique name and ticker (1-32 chars).
+                </p>
               </div>
               <Input
                 label="Token Name *"
-                placeholder="e.g. Stellar Doge"
+                placeholder="e.g. Stellar Orbit"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 onBlur={() => markTouched('name')}
@@ -254,7 +323,7 @@ export function CreateTokenForm() {
               />
               <Input
                 label="Token Symbol *"
-                placeholder="e.g. DOGE"
+                placeholder="e.g. ORBIT"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value.toUpperCase())}
                 onBlur={() => markTouched('symbol')}
@@ -266,8 +335,12 @@ export function CreateTokenForm() {
           {currentStep === 2 && (
             <div className="space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-foreground">Supply & Decimals</h3>
-                <p className="text-xs text-muted-foreground mt-1">Configure the total supply and decimal precision.</p>
+                <h3 className="text-sm font-semibold text-foreground">
+                  Supply & Immutable Fee
+                </h3>
+                <p className="text-xs text-muted-foreground mt-1">
+                  Parameters are locked on-chain at creation and cannot be changed later.
+                </p>
               </div>
               <Input
                 label="Max Supply *"
@@ -281,14 +354,31 @@ export function CreateTokenForm() {
               <Input
                 label="Decimals *"
                 type="number"
-                placeholder="7"
                 value={decimals}
                 onChange={(e) => setDecimals(e.target.value)}
                 onBlur={() => markTouched('decimals')}
                 error={touched.decimals ? errors.decimals : undefined}
               />
-              <div className="bg-muted/50 border border-border rounded-md p-3 text-xs text-muted-foreground">
-                <p><strong className="text-foreground">Bonding Curve:</strong> Initial price {CURVE_DEFAULTS.initialPrice} XLM, steepness {CURVE_DEFAULTS.steepness}, reserve target {CURVE_DEFAULTS.reserveTarget} XLM.</p>
+              <Input
+                label="Immutable Creator Fee (bps, 0-100 = 0%-1%)"
+                type="number"
+                min={0}
+                max={100}
+                value={feeBps}
+                onChange={(e) => setFeeBps(e.target.value)}
+                onBlur={() => markTouched('feeBps')}
+                error={touched.feeBps ? errors.feeBps : undefined}
+              />
+              <div className="bg-muted/50 border border-border rounded-md p-3 text-xs text-muted-foreground space-y-1">
+                <p>
+                  <strong className="text-foreground">Constant-Product Curve:</strong>{' '}
+                  2,000 XLM virtual reserve · 1B virtual tokens · 800M curve supply (8,000 XLM
+                  to sell out, 25x price growth).
+                </p>
+                <p>
+                  <strong className="text-foreground">Anti-Rug Lock:</strong> Curve is set as
+                  token admin. Creator cannot mint, seize, pause, freeze, or raise fees.
+                </p>
               </div>
             </div>
           )}
@@ -297,7 +387,9 @@ export function CreateTokenForm() {
             <div className="space-y-4">
               <div>
                 <h3 className="text-sm font-semibold text-foreground">Optional Details</h3>
-                <p className="text-xs text-muted-foreground mt-1">Add an icon and description for your token.</p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  Add an icon URL and short description.
+                </p>
               </div>
               <Input
                 label="Image URL"
@@ -309,10 +401,15 @@ export function CreateTokenForm() {
               />
               <div className="space-y-1.5">
                 <div className="flex justify-between items-center">
-                  <label htmlFor="token-description" className="text-sm font-medium text-muted-foreground">
+                  <label
+                    htmlFor="token-description"
+                    className="text-sm font-medium text-muted-foreground"
+                  >
                     Description
                   </label>
-                  <span className="text-xs text-muted-foreground">{description.length}/500</span>
+                  <span className="text-xs text-muted-foreground">
+                    {description.length}/500
+                  </span>
                 </div>
                 <textarea
                   id="token-description"
@@ -334,7 +431,10 @@ export function CreateTokenForm() {
             <div className="space-y-4">
               <div>
                 <h3 className="text-sm font-semibold text-foreground">Review & Launch</h3>
-                <p className="text-xs text-muted-foreground mt-1">Verify your token details before forging.</p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  Sign with Freighter to deploy real token & curve contracts on Stellar{' '}
+                  {network}.
+                </p>
               </div>
               <div className="space-y-2 text-sm">
                 <div className="flex justify-between py-2 border-b border-border">
@@ -343,28 +443,26 @@ export function CreateTokenForm() {
                 </div>
                 <div className="flex justify-between py-2 border-b border-border">
                   <span className="text-muted-foreground">Symbol</span>
-                  <span className="font-medium text-foreground">${symbol.toUpperCase()}</span>
+                  <span className="font-medium text-foreground">
+                    ${symbol.toUpperCase()}
+                  </span>
                 </div>
                 <div className="flex justify-between py-2 border-b border-border">
                   <span className="text-muted-foreground">Max Supply</span>
                   <span className="font-mono font-medium text-foreground">{maxSupply}</span>
                 </div>
                 <div className="flex justify-between py-2 border-b border-border">
-                  <span className="text-muted-foreground">Decimals</span>
-                  <span className="font-mono font-medium text-foreground">{decimals}</span>
+                  <span className="text-muted-foreground">Immutable Fee</span>
+                  <span className="font-mono font-medium text-foreground">
+                    {(Number(feeBps) / 100).toFixed(2)}% ({feeBps} bps)
+                  </span>
                 </div>
-                {imageUri && (
-                  <div className="flex justify-between py-2 border-b border-border">
-                    <span className="text-muted-foreground">Image</span>
-                    <span className="font-mono text-xs text-foreground truncate max-w-[200px]">{imageUri}</span>
-                  </div>
-                )}
-                {description && (
-                  <div className="py-2">
-                    <span className="text-muted-foreground">Description</span>
-                    <p className="text-foreground mt-1">{description}</p>
-                  </div>
-                )}
+                <div className="flex justify-between py-2 border-b border-border">
+                  <span className="text-muted-foreground">Token Admin</span>
+                  <span className="font-mono text-xs text-success">
+                    Bonding Curve (creator locked out)
+                  </span>
+                </div>
               </div>
             </div>
           )}
@@ -384,16 +482,23 @@ export function CreateTokenForm() {
         {currentStep < 4 ? (
           !isConnected ? (
             <Button onClick={connect} disabled={isConnecting}>
-              {isConnecting ? 'Connecting...' : 'Connect Wallet'}
+              {isConnecting ? 'Connecting...' : 'Connect Freighter'}
             </Button>
           ) : (
-            <Button onClick={() => setCurrentStep((s) => s + 1)} disabled={!canProceed(currentStep)}>
+            <Button
+              onClick={() => setCurrentStep((s) => s + 1)}
+              disabled={!canProceed(currentStep)}
+            >
               Continue
             </Button>
           )
         ) : (
           <Button onClick={handleSubmit} disabled={isSubmitting}>
-            {isSubmitting ? 'Forging...' : !isConnected ? 'Connect Wallet' : 'Launch Token'}
+            {isSubmitting
+              ? 'Forging On-Chain...'
+              : !isConnected
+                ? 'Connect Freighter'
+                : 'Launch Token'}
           </Button>
         )}
       </div>

@@ -1,169 +1,498 @@
-use soroban_sdk::testutils;
-use soroban_sdk::{Address, Env};
+use forgex_token::{TokenContract, TokenContractClient};
+use soroban_sdk::testutils::{self, Ledger, MockAuth, MockAuthInvoke};
+use soroban_sdk::token::{Client as AssetClient, StellarAssetClient};
+use soroban_sdk::{Address, BytesN, Env, IntoVal, String};
 
 use crate::curve::{BondingCurveContract, BondingCurveContractClient, CurveParams};
-
-// Integration test harness notes:
-//
-// The following represents the complete integration testing structure that
-// should be deployed once token and factory contracts are fully available:
-//
-// 1. Token Contract Integration:
-//    - Deploy SEP-41 token contract
-//    - Verify token transfer authorization flow
-//    - Test token approval for curve operations
-//
-// 2. Factory Contract Integration:
-//    - Deploy factory contract
-//    - Register token with factory
-//    - Create bonding curve through factory
-//    - Verify curve registration in factory
-//
-// 3. Cross-Contract Trading:
-//    - Execute buy: token.approve(curve) -> curve.buy() -> token.transfer()
-//    - Execute sell: curve.sell() -> token.transfer()
-//    - Verify token balances after each operation
-//    - Test reserve accounting matches token transfers
-//
-// 4. Admin Operations:
-//    - Set fees through curve, verify factory audits changes
-//    - Withdraw fees from curve, verify to correct recipient
-//    - Update curve parameters through factory
-//
-// Current test suite below validates curve behavior in isolation.
-// Once cross-contract APIs stabilize, integration tests can be enabled.
+use crate::math::SCALE;
 
 fn generate_address(env: &Env) -> Address {
     <Address as testutils::Address>::generate(env)
 }
 
-fn deploy_curve<'a>(env: &'a Env) -> (Address, BondingCurveContractClient<'a>) {
-    let token_id = generate_address(env);
+fn default_params() -> CurveParams {
+    CurveParams {
+        virtual_xlm_reserve: 2_000 * SCALE,
+        virtual_token_reserve: 1_000_000_000 * SCALE,
+        curve_supply: 800_000_000 * SCALE,
+    }
+}
+
+struct TestHarness<'a> {
+    curve_id: Address,
+    curve: BondingCurveContractClient<'a>,
+    token_id: Address,
+    token: TokenContractClient<'a>,
+    xlm_id: Address,
+    xlm: AssetClient<'a>,
+    xlm_admin_client: StellarAssetClient<'a>,
+    admin: Address,
+}
+
+fn deploy_curve_with_fee<'a>(env: &'a Env, fee_rate: i128) -> TestHarness<'a> {
     let admin = generate_address(env);
-    let contract_id = env.register(BondingCurveContract, ());
-    let client = BondingCurveContractClient::new(env, &contract_id);
-    let params = CurveParams {
-        initial_price: 10_000_000,
-        steepness: 100,
-        reserve_target: 5_000_000_000_000,
-    };
-    client.initialize(&token_id, &params, &admin);
-    (contract_id, client)
+    let xlm_admin = generate_address(env);
+    let xlm_sac = env.register_stellar_asset_contract_v2(xlm_admin);
+    let xlm_id = xlm_sac.address();
+    let xlm = AssetClient::new(env, &xlm_id);
+    let xlm_admin_client = StellarAssetClient::new(env, &xlm_id);
+
+    let curve_id = env.register(BondingCurveContract, ());
+    let curve = BondingCurveContractClient::new(env, &curve_id);
+
+    let token_id = env.register(TokenContract, ());
+    let token = TokenContractClient::new(env, &token_id);
+    // Curve is the permanent token admin so it can mint on buy and burn on sell,
+    // while exposing no path to admin_transfer, pause, revoke, hooks, or upgrade.
+    token.initialize(
+        &curve_id,
+        &String::from_str(env, "Test Token"),
+        &String::from_str(env, "TEST"),
+        &7u32,
+        &(1_000_000_000 * SCALE),
+    );
+
+    curve.initialize(&token_id, &xlm_id, &default_params(), &admin, &fee_rate);
+
+    TestHarness {
+        curve_id,
+        curve,
+        token_id,
+        token,
+        xlm_id,
+        xlm,
+        xlm_admin_client,
+        admin,
+    }
+}
+
+fn deploy_curve<'a>(env: &'a Env) -> TestHarness<'a> {
+    deploy_curve_with_fee(env, 0)
+}
+
+fn fund_trader(h: &TestHarness, trader: &Address, xlm_stroops: i128) {
+    h.xlm_admin_client.mint(trader, &xlm_stroops);
 }
 
 #[test]
 fn test_initialize() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let price = client.get_price();
-    assert_eq!(price, 10_000_000);
+    let h = deploy_curve_with_fee(&env, 100);
+    assert_eq!(h.curve.get_price(), 20);
+    assert_eq!(h.curve.get_reserve_asset(), h.xlm_id);
+    assert_eq!(h.curve.get_fee_rate(), 100);
+    assert_eq!(h.curve.get_reserve(), 0);
+    assert_eq!(h.curve.get_tokens_sold(), 0);
 }
 
 #[test]
-fn test_get_reserve_initial() {
+fn test_initialize_rejects_fee_above_1_percent_or_negative() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    assert_eq!(client.get_reserve(), 0);
-}
+    let admin = generate_address(&env);
+    let token_id = generate_address(&env);
+    let xlm_id = generate_address(&env);
 
-#[test]
-fn test_get_tokens_sold_initial() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    assert_eq!(client.get_tokens_sold(), 0);
+    // 101 bps (> 1%) is rejected.
+    let curve_id = env.register(BondingCurveContract, ());
+    let curve = BondingCurveContractClient::new(&env, &curve_id);
+    assert!(curve
+        .try_initialize(&token_id, &xlm_id, &default_params(), &admin, &101i128)
+        .is_err());
+
+    // 10_000 bps (100%) is rejected.
+    assert!(curve
+        .try_initialize(&token_id, &xlm_id, &default_params(), &admin, &10_000i128)
+        .is_err());
+
+    // Negative fee is rejected.
+    assert!(curve
+        .try_initialize(&token_id, &xlm_id, &default_params(), &admin, &(-1i128))
+        .is_err());
+
+    // 100 bps (exact 1% cap) succeeds.
+    curve.initialize(&token_id, &xlm_id, &default_params(), &admin, &100i128);
+    assert_eq!(curve.get_fee_rate(), 100);
 }
 
 #[test]
 fn test_get_curve_info() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let info = client.get_curve_info();
-    assert_eq!(info.price, 10_000_000);
+    let h = deploy_curve_with_fee(&env, 50);
+    let info = h.curve.get_curve_info();
+    assert_eq!(info.token_id, h.token_id);
+    assert_eq!(info.reserve_asset, h.xlm_id);
+    assert_eq!(info.admin, h.admin);
+    assert_eq!(info.fee_rate, 50);
+    assert_eq!(info.price, 20);
     assert_eq!(info.reserve, 0);
     assert_eq!(info.tokens_sold, 0);
+    assert_eq!(info.cap, 800_000_000 * SCALE);
+}
+
+#[test]
+fn test_buy_and_sell_move_real_xlm_and_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = deploy_curve_with_fee(&env, 100);
+    let trader = generate_address(&env);
+    let initial_xlm = 1_000 * SCALE;
+    fund_trader(&h, &trader, initial_xlm);
+
+    let amount = 100_000_000 * SCALE;
+    let owed = h.curve.buy(&trader, &amount, &i128::MAX, &u64::MAX);
+    assert!(owed > 0);
+    assert_eq!(h.token.balance_of(&trader), amount);
+    assert_eq!(h.token.total_supply(), amount);
+    assert_eq!(
+        h.xlm.balance(&h.curve_id),
+        h.curve.get_reserve() + h.curve.get_admin_fees()
+    );
+    assert_eq!(h.xlm.balance(&trader), initial_xlm - owed);
+
+    let net = h.curve.sell(&trader, &amount, &0i128, &u64::MAX);
+    assert!(net > 0);
+    assert!(net < owed, "buy then sell must never profit");
+    assert_eq!(h.token.balance_of(&trader), 0);
+    assert_eq!(h.token.total_supply(), 0);
+    assert_eq!(h.curve.get_tokens_sold(), 0);
+    assert_eq!(
+        h.xlm.balance(&h.curve_id),
+        h.curve.get_reserve() + h.curve.get_admin_fees()
+    );
+    assert_eq!(h.xlm.balance(&trader), initial_xlm - owed + net);
+}
+
+#[test]
+fn test_buy_then_sell_never_makes_a_profit_even_at_zero_fee() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = deploy_curve_with_fee(&env, 0);
+    let trader = generate_address(&env);
+    fund_trader(&h, &trader, 5_000 * SCALE);
+
+    for amount in [
+        1_000 * SCALE,
+        10_000_000 * SCALE,
+        50_000_000 * SCALE,
+        250_000_000 * SCALE,
+    ] {
+        let xlm_before = h.xlm.balance(&trader);
+        let paid = h.curve.buy(&trader, &amount, &i128::MAX, &u64::MAX);
+        let received = h.curve.sell(&trader, &amount, &0i128, &u64::MAX);
+        let xlm_after = h.xlm.balance(&trader);
+
+        assert!(received <= paid, "sell payout must never exceed buy cost");
+        assert!(xlm_after <= xlm_before, "trader XLM must never increase");
+        assert_eq!(
+            h.xlm.balance(&h.curve_id),
+            h.curve.get_reserve() + h.curve.get_admin_fees()
+        );
+    }
+}
+
+#[test]
+fn test_random_multi_user_trades_keep_invariants_and_everyone_can_exit() {
+    // Test both 0% fee (pure rounding edge case) and 1% max fee.
+    for fee_rate in [0i128, 100i128] {
+        let env = Env::default();
+        env.mock_all_auths();
+        let h = deploy_curve_with_fee(&env, fee_rate);
+
+        let mut users = [
+            generate_address(&env),
+            generate_address(&env),
+            generate_address(&env),
+            generate_address(&env),
+            generate_address(&env),
+        ];
+        for u in &users {
+            fund_trader(&h, u, 10_000 * SCALE);
+        }
+
+        // Deterministic xorshift64 PRNG for repeatable randomized testing.
+        let mut seed: u64 = 0x5EED_F026_E001_CAFEu64 ^ (fee_rate as u64);
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut total_user_xlm_spent = 0i128;
+        let mut total_user_xlm_received = 0i128;
+
+        for step in 0..80 {
+            let idx = (next_u64() as usize) % users.len();
+            let user = &users[idx];
+            let bal = h.token.balance_of(user);
+            let remaining_cap = h.curve.get_cap() - h.curve.get_tokens_sold();
+
+            let do_sell = bal > 10_000 * SCALE && (next_u64() % 2 == 0 || remaining_cap < 5_000_000 * SCALE);
+            if do_sell {
+                let frac = ((next_u64() % 90) + 10) as i128; // 10%..99% of user balance
+                let sell_amt = (bal * frac) / 100;
+                if sell_amt > 0 {
+                    let net = h.curve.sell(user, &sell_amt, &0i128, &u64::MAX);
+                    assert!(net > 0);
+                    total_user_xlm_received += net;
+                }
+            } else if remaining_cap > 100_000 * SCALE {
+                let max_chunk = remaining_cap.min(40_000_000 * SCALE);
+                let buy_amt = (((next_u64() % 39) + 1) as i128 * 1_000_000 * SCALE).min(max_chunk);
+                let (quote_cost, quote_fee) = h.curve.quote_buy(&buy_amt);
+                let needed = quote_cost + quote_fee;
+                if h.xlm.balance(user) >= needed {
+                    let paid = h.curve.buy(user, &buy_amt, &needed, &u64::MAX);
+                    assert_eq!(paid, needed);
+                    total_user_xlm_spent += paid;
+                }
+            }
+
+            // Periodically withdraw fees mid-session to confirm withdrawals never break solvency.
+            if step % 20 == 19 && h.curve.get_admin_fees() > 0 {
+                let fee_dest = generate_address(&env);
+                let withdrawn = h.curve.withdraw_fees(&fee_dest);
+                assert_eq!(h.xlm.balance(&fee_dest), withdrawn);
+            }
+
+            // Invariant 1: curve XLM balance ALWAYS equals reserve + unclaimed fees.
+            assert_eq!(
+                h.xlm.balance(&h.curve_id),
+                h.curve.get_reserve() + h.curve.get_admin_fees(),
+                "XLM balance diverged from reserve + fees at step {step}"
+            );
+            // Invariant 2: curve tokens_sold ALWAYS equals token total_supply.
+            assert_eq!(h.curve.get_tokens_sold(), h.token.total_supply());
+        }
+
+        // Every single holder MUST be able to exit 100% of their remaining balance.
+        for user in users.iter_mut() {
+            let bal = h.token.balance_of(user);
+            if bal > 0 {
+                let net = h.curve.sell(user, &bal, &0i128, &u64::MAX);
+                assert!(net > 0);
+                total_user_xlm_received += net;
+                assert_eq!(h.token.balance_of(user), 0);
+            }
+            assert_eq!(
+                h.xlm.balance(&h.curve_id),
+                h.curve.get_reserve() + h.curve.get_admin_fees()
+            );
+        }
+
+        // All tokens exited cleanly.
+        assert_eq!(h.curve.get_tokens_sold(), 0);
+        assert_eq!(h.token.total_supply(), 0);
+        // Aggregate users never extracted more XLM than they put in.
+        assert!(total_user_xlm_received <= total_user_xlm_spent);
+        assert!(h.curve.get_reserve() >= 0);
+    }
+}
+
+#[test]
+fn test_creator_cannot_mint_seize_freeze_hook_or_upgrade_token() {
+    let env = Env::default();
+    let h = deploy_curve_with_fee(&env, 100);
+    let creator = h.admin.clone();
+    let holder = generate_address(&env);
+
+    // Fund holder and buy tokens (using mock_all_auths only for setup).
+    env.mock_all_auths();
+    fund_trader(&h, &holder, 1_000 * SCALE);
+    h.curve
+        .buy(&holder, &(10_000_000 * SCALE), &i128::MAX, &u64::MAX);
+
+    // Now clear mock_all_auths and ONLY authorize as `creator` (never as `curve_id`).
+    // Every single privileged token action by `creator` MUST fail!
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "mint",
+            args: (creator.clone(), 1_000i128).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token.try_mint(&creator, &1_000i128).is_err(),
+        "creator must NOT be able to mint tokens"
+    );
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "admin_transfer",
+            args: (holder.clone(), creator.clone(), 1_000i128).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token
+            .try_admin_transfer(&holder, &creator, &1_000i128)
+            .is_err(),
+        "creator must NOT be able to seize holder tokens via admin_transfer"
+    );
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "set_paused",
+            args: (true,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token.try_set_paused(&true).is_err(),
+        "creator must NOT be able to pause the token"
+    );
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "set_authorized",
+            args: (holder.clone(), false).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token.try_set_authorized(&holder, &false).is_err(),
+        "creator must NOT be able to freeze/revoke a holder"
+    );
+
+    let fake_hook = generate_address(&env);
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "set_transfer_hook",
+            args: (Some(fake_hook.clone()),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token.try_set_transfer_hook(&Some(fake_hook)).is_err(),
+        "creator must NOT be able to attach a transfer hook"
+    );
+
+    let fake_wasm = BytesN::from_array(&env, &[9u8; 32]);
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &h.token_id,
+            fn_name: "upgrade",
+            args: (fake_wasm.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(
+        h.token.try_upgrade(&fake_wasm).is_err(),
+        "creator must NOT be able to upgrade the token"
+    );
+
+    // Holder's balance is untouched and token is not paused or revoked.
+    assert_eq!(h.token.balance_of(&holder), 10_000_000 * SCALE);
+    assert!(!h.token.paused());
+    assert!(h.token.authorized(&holder));
 }
 
 #[test]
 fn test_buy_rejects_non_positive_amounts() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
+    let h = deploy_curve(&env);
     let buyer = generate_address(&env);
-    let max_cost = i128::MAX;
-    assert!(client
-        .try_buy(&buyer, &0i128, &max_cost, &u64::MAX)
+    fund_trader(&h, &buyer, 1_000 * SCALE);
+
+    assert!(h.curve.try_buy(&buyer, &0i128, &i128::MAX, &u64::MAX).is_err());
+    assert!(h
+        .curve
+        .try_buy(&buyer, &(-10i128), &i128::MAX, &u64::MAX)
         .is_err());
-    assert!(client
-        .try_buy(&buyer, &(-10i128), &max_cost, &u64::MAX)
-        .is_err());
-    assert_eq!(client.get_tokens_sold(), 0);
-    assert_eq!(client.get_reserve(), 0);
+    assert_eq!(h.curve.get_tokens_sold(), 0);
+    assert_eq!(h.curve.get_reserve(), 0);
 }
 
 #[test]
-fn test_buy_slippage_protection() {
+fn test_expired_deadline_and_slippage_fail_with_no_state_change() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
+    let h = deploy_curve_with_fee(&env, 100);
+    let trader = generate_address(&env);
+    fund_trader(&h, &trader, 2_000 * SCALE);
 
-    // A limit below any possible cost (negative) is refused and leaves state
-    // untouched.
-    let before_sold = client.get_tokens_sold();
-    let before_reserve = client.get_reserve();
-    assert!(client
-        .try_buy(&buyer, &1000i128, &(-1i128), &u64::MAX)
+    env.ledger().set_timestamp(1_000_000);
+    let amount = 10_000_000 * SCALE;
+    h.curve.buy(&trader, &amount, &i128::MAX, &1_000_000);
+
+    let snap_reserve = h.curve.get_reserve();
+    let snap_sold = h.curve.get_tokens_sold();
+    let snap_fees = h.curve.get_admin_fees();
+    let snap_curve_xlm = h.xlm.balance(&h.curve_id);
+    let snap_trader_xlm = h.xlm.balance(&trader);
+    let snap_trader_tok = h.token.balance_of(&trader);
+
+    // 1. Expired deadline on buy and sell -> zero state change.
+    env.ledger().set_timestamp(1_000_001);
+    assert!(h
+        .curve
+        .try_buy(&trader, &amount, &i128::MAX, &1_000_000)
         .is_err());
-    assert_eq!(client.get_tokens_sold(), before_sold);
-    assert_eq!(client.get_reserve(), before_reserve);
+    assert!(h
+        .curve
+        .try_sell(&trader, &(amount / 2), &0i128, &1_000_000)
+        .is_err());
 
-    // The same purchase succeeds with a permissive limit.
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    assert_eq!(client.get_tokens_sold(), 1000);
+    // 2. Slippage exceeded on buy -> zero state change.
+    let (q_cost, q_fee) = h.curve.quote_buy(&amount);
+    assert!(h
+        .curve
+        .try_buy(&trader, &amount, &(q_cost + q_fee - 1), &2_000_000)
+        .is_err());
+
+    // 3. Slippage below min_payout on sell -> zero state change.
+    let (q_pay, q_sell_fee) = h.curve.quote_sell(&(amount / 2));
+    assert!(h
+        .curve
+        .try_sell(&trader, &(amount / 2), &(q_pay - q_sell_fee + 1), &2_000_000)
+        .is_err());
+
+    // Verify EVERY state field is completely unchanged.
+    assert_eq!(h.curve.get_reserve(), snap_reserve);
+    assert_eq!(h.curve.get_tokens_sold(), snap_sold);
+    assert_eq!(h.curve.get_admin_fees(), snap_fees);
+    assert_eq!(h.xlm.balance(&h.curve_id), snap_curve_xlm);
+    assert_eq!(h.xlm.balance(&trader), snap_trader_xlm);
+    assert_eq!(h.token.balance_of(&trader), snap_trader_tok);
 }
 
 #[test]
-fn test_sell_rejects_invalid_amounts() {
+fn test_sell_rejects_invalid_and_zero_payout_amounts() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
+    let h = deploy_curve(&env);
     let seller = generate_address(&env);
-    let min_payout = 0i128;
-    // Selling nothing or more than the total sold is rejected.
-    assert!(client
-        .try_sell(&seller, &0i128, &min_payout, &u64::MAX)
-        .is_err());
-    assert!(client
-        .try_sell(&seller, &(-10i128), &min_payout, &u64::MAX)
-        .is_err());
-    // Nothing has been sold yet, so any positive sell amount is also invalid.
-    assert!(client
-        .try_sell(&seller, &100i128, &min_payout, &u64::MAX)
-        .is_err());
-    assert_eq!(client.get_tokens_sold(), 0);
-    assert_eq!(client.get_reserve(), 0);
-}
+    fund_trader(&h, &seller, 1_000 * SCALE);
 
-#[test]
-fn test_sell_slippage_protection() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let seller = generate_address(&env);
-    client.buy(&seller, &1000i128, &i128::MAX, &u64::MAX);
-
-    // A minimum payout that can never be achieved is refused and leaves state
-    // untouched; an achievable minimum is accepted.
-    assert!(client
-        .try_sell(&seller, &500i128, &i128::MAX, &u64::MAX)
+    assert!(h.curve.try_sell(&seller, &0i128, &0i128, &u64::MAX).is_err());
+    assert!(h
+        .curve
+        .try_sell(&seller, &(-10i128), &0i128, &u64::MAX)
         .is_err());
-    assert_eq!(client.get_tokens_sold(), 1000);
-    client.sell(&seller, &500i128, &0i128, &u64::MAX);
-    assert_eq!(client.get_tokens_sold(), 500);
+    assert!(h
+        .curve
+        .try_sell(&seller, &100i128, &0i128, &u64::MAX)
+        .is_err());
+
+    let paid = h.curve.buy(&seller, &1i128, &i128::MAX, &u64::MAX);
+    assert_eq!(paid, 1);
+    assert!(h.curve.try_sell(&seller, &1i128, &0i128, &u64::MAX).is_err());
+    assert_eq!(h.token.balance_of(&seller), 1);
 }
 
 #[test]
@@ -172,464 +501,148 @@ fn test_reentrancy_guard_blocks_nested_entry() {
 
     let env = Env::default();
     env.mock_all_auths();
-    let (id, client) = deploy_curve(&env);
+    let h = deploy_curve(&env);
     let trader = generate_address(&env);
+    fund_trader(&h, &trader, 1_000 * SCALE);
 
-    // Prime the curve so both orders below would otherwise succeed.
-    client.buy(&trader, &1000i128, &i128::MAX, &u64::MAX);
+    let amount = 10_000_000 * SCALE;
+    h.curve.buy(&trader, &amount, &i128::MAX, &u64::MAX);
 
-    // Simulate an in-progress operation by raising the guard flag directly;
-    // a fresh buy and sell are both refused with state untouched.
-    env.as_contract(&id, || {
+    env.as_contract(&h.curve_id, || {
         env.storage()
             .persistent()
             .set(&symbol_short!("in_flight"), &true);
     });
-    assert!(client
-        .try_buy(&trader, &100i128, &i128::MAX, &u64::MAX)
+    assert!(h
+        .curve
+        .try_buy(&trader, &(1_000_000 * SCALE), &i128::MAX, &u64::MAX)
         .is_err());
-    assert!(client
-        .try_sell(&trader, &100i128, &0i128, &u64::MAX)
+    assert!(h
+        .curve
+        .try_sell(&trader, &(1_000_000 * SCALE), &0i128, &u64::MAX)
         .is_err());
-    assert_eq!(client.get_tokens_sold(), 1000);
+    assert_eq!(h.curve.get_tokens_sold(), amount);
 
-    // Once the flag is cleared the next trade succeeds, proving the guard is
-    // released after every successful liquidity operation.
-    env.as_contract(&id, || {
+    env.as_contract(&h.curve_id, || {
         env.storage()
             .persistent()
             .set(&symbol_short!("in_flight"), &false);
     });
-    client.sell(&trader, &100i128, &0i128, &u64::MAX);
-    assert_eq!(client.get_tokens_sold(), 900);
+    h.curve
+        .sell(&trader, &(1_000_000 * SCALE), &0i128, &u64::MAX);
+    assert_eq!(h.curve.get_tokens_sold(), amount - 1_000_000 * SCALE);
 }
 
 #[test]
-fn test_trades_respect_deadline() {
-    use soroban_sdk::testutils::Ledger;
-
+fn test_withdraw_fees_transfers_real_xlm_and_never_touches_reserve() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
+    let h = deploy_curve_with_fee(&env, 100);
     let trader = generate_address(&env);
-
-    // Move the ledger to a known time; buy and sell already executing before
-    // their deadline still succeed.
-    env.ledger().set_timestamp(1_000_000);
-    client.buy(&trader, &1000i128, &i128::MAX, &1_000_000);
-
-    // Once the ledger moves past the deadline the same order is refused.
-    env.ledger().set_timestamp(1_000_001);
-    assert!(client
-        .try_buy(&trader, &100i128, &i128::MAX, &1_000_000)
-        .is_err());
-    assert!(client
-        .try_sell(&trader, &100i128, &0i128, &1_000_000)
-        .is_err());
-
-    // A deadline in the future still permits execution.
-    assert_eq!(client.get_tokens_sold(), 1000);
-    client.sell(&trader, &500i128, &0i128, &1_000_001);
-    assert_eq!(client.get_tokens_sold(), 500);
-}
-
-#[test]
-fn test_buy_keeps_state_consistent() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-    let cost = client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    // After a buy the recorded supply always grows by the bought amount and
-    // the reserve always grows by the charged cost, whatever the cost is.
-    assert_eq!(client.get_tokens_sold(), 1000);
-    assert_eq!(client.get_reserve(), cost);
-    let info = client.get_curve_info();
-    assert_eq!(info.tokens_sold, 1000);
-    assert_eq!(info.reserve, cost);
-    assert_eq!(info.market_cap, info.price * info.tokens_sold / 10_000_000);
-}
-
-#[test]
-fn test_admin_fees_on_buy() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    // Set fee rate to 1% (100 basis points out of 10000)
-    client.set_fee_rate(&100i128);
-
-    let owed = client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    let admin_fees = client.get_admin_fees();
-
-    // Owed amount should be cost + (cost * 100 / 10000)
-    // Admin fees should be collected
-    assert!(admin_fees > 0);
-    assert!(owed > 0);
-}
-
-#[test]
-fn test_admin_fees_on_sell() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    // Set fee rate to 1%
-    client.set_fee_rate(&100i128);
-
-    // Buy first to have something to sell
-    client.buy(&trader, &1000i128, &i128::MAX, &u64::MAX);
-    let fees_after_buy = client.get_admin_fees();
-
-    // Sell half
-    let net_payout = client.sell(&trader, &500i128, &0i128, &u64::MAX);
-    let fees_after_sell = client.get_admin_fees();
-
-    // Fees should accumulate from both buy and sell
-    assert!(fees_after_buy > 0);
-    assert!(fees_after_sell > fees_after_buy);
-    assert!(net_payout > 0);
-}
-
-#[test]
-fn test_withdraw_fees_admin_only() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    // Set fee rate to 1%
-    client.set_fee_rate(&100i128);
-
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    let fees = client.get_admin_fees();
-    assert!(fees > 0);
-
-    // Admin can withdraw fees
     let recipient = generate_address(&env);
-    let withdrawn = client.withdraw_fees(&recipient);
-    assert_eq!(withdrawn, fees);
-    assert_eq!(client.get_admin_fees(), 0);
+    fund_trader(&h, &trader, 2_000 * SCALE);
+
+    let buy_amount = 100_000_000 * SCALE;
+    let owed = h.curve.buy(&trader, &buy_amount, &i128::MAX, &u64::MAX);
+    let reserve_after_buy = h.curve.get_reserve();
+    let fees_after_buy = h.curve.get_admin_fees();
+    assert_eq!(reserve_after_buy + fees_after_buy, owed);
+    assert_eq!(
+        h.xlm.balance(&h.curve_id),
+        reserve_after_buy + fees_after_buy
+    );
+
+    h.curve
+        .sell(&trader, &(50_000_000 * SCALE), &0i128, &u64::MAX);
+    let reserve_before_withdraw = h.curve.get_reserve();
+    let fees_before_withdraw = h.curve.get_admin_fees();
+    assert!(fees_before_withdraw > fees_after_buy);
+
+    let withdrawn = h.curve.withdraw_fees(&recipient);
+    assert_eq!(withdrawn, fees_before_withdraw);
+    assert_eq!(h.xlm.balance(&recipient), withdrawn);
+    assert_eq!(h.curve.get_admin_fees(), 0);
+    assert_eq!(h.curve.get_reserve(), reserve_before_withdraw);
+    assert_eq!(h.xlm.balance(&h.curve_id), reserve_before_withdraw);
+
+    // Second withdraw fails since no fees remain (cannot touch reserve).
+    assert!(h.curve.try_withdraw_fees(&recipient).is_err());
+
+    let exit_net = h
+        .curve
+        .sell(&trader, &(50_000_000 * SCALE), &0i128, &u64::MAX);
+    assert!(exit_net > 0);
+    assert_eq!(h.curve.get_tokens_sold(), 0);
+    assert_eq!(
+        h.xlm.balance(&h.curve_id),
+        h.curve.get_reserve() + h.curve.get_admin_fees()
+    );
 }
 
 #[test]
-fn test_withdraw_fees_fails_when_no_fees() {
+fn test_full_curve_supply_can_be_bought_for_8000_xlm() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let recipient = generate_address(&env);
+    let h = deploy_curve(&env);
+    let whale = generate_address(&env);
+    fund_trader(&h, &whale, 10_000 * SCALE);
 
-    // No fees accumulated yet
-    assert!(client.try_withdraw_fees(&recipient).is_err());
-}
+    let total_cost = h
+        .curve
+        .buy(&whale, &(800_000_000 * SCALE), &i128::MAX, &u64::MAX);
+    assert_eq!(total_cost, 8_000 * SCALE);
+    assert!(h.curve.is_graduated());
+    assert_eq!(h.curve.get_price(), 500);
+    assert_eq!(h.token.balance_of(&whale), 800_000_000 * SCALE);
+    assert_eq!(h.xlm.balance(&h.curve_id), 8_000 * SCALE);
 
-#[test]
-fn test_fee_rate_initialization() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-
-    // Fee rate should start at 0
-    let rate = client.get_fee_rate();
-    assert_eq!(rate, 0);
-}
-
-#[test]
-fn test_set_fee_rate_admin_only() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-
-    // Admin can set fee rate
-    client.set_fee_rate(&100i128);
-    assert_eq!(client.get_fee_rate(), 100);
-
-    // Setting invalid fee rate fails
-    assert!(client.try_set_fee_rate(&10001i128).is_err());
-    assert!(client.try_set_fee_rate(&(-1i128)).is_err());
-}
-
-#[test]
-fn test_buy_sell_size_limits() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    // Set buy limits: min=100, max=5000
-    client.set_buy_limits(&100i128, &5000i128);
-
-    // Buy below minimum fails
-    assert!(client
-        .try_buy(&buyer, &50i128, &i128::MAX, &u64::MAX)
-        .is_err());
-
-    // Buy within limits succeeds
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-
-    // Buy above maximum fails
-    assert!(client
-        .try_buy(&buyer, &6000i128, &i128::MAX, &u64::MAX)
+    assert!(h
+        .curve
+        .try_buy(&whale, &1i128, &i128::MAX, &u64::MAX)
         .is_err());
 }
 
 #[test]
-fn test_sell_size_limits() {
+fn test_defect_initialize_cannot_be_reinitialized() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let seller = generate_address(&env);
-
-    // Buy some tokens first
-    client.buy(&seller, &2000i128, &i128::MAX, &u64::MAX);
-
-    // Set sell limits: min=100, max=1000
-    client.set_sell_limits(&100i128, &1000i128);
-
-    // Sell below minimum fails
-    assert!(client
-        .try_sell(&seller, &50i128, &0i128, &u64::MAX)
-        .is_err());
-
-    // Sell within limits succeeds
-    client.sell(&seller, &500i128, &0i128, &u64::MAX);
-
-    // Sell above maximum fails
-    assert!(client
-        .try_sell(&seller, &1500i128, &0i128, &u64::MAX)
-        .is_err());
-}
-
-#[test]
-fn test_curve_cap_graduation() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
+    let h = deploy_curve_with_fee(&env, 100);
     let buyer = generate_address(&env);
+    fund_trader(&h, &buyer, 1_000 * SCALE);
 
-    // Set cap to 1000
-    client.set_cap(&1000i128);
-    assert!(!client.is_graduated());
+    let cost = h
+        .curve
+        .buy(&buyer, &(10_000_000 * SCALE), &i128::MAX, &u64::MAX);
+    assert!(cost > 0);
+    let before = h.curve.get_curve_info();
 
-    // Buy to cap
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    assert!(client.is_graduated());
+    let attacker = generate_address(&env);
+    let fake_token = generate_address(&env);
+    let fake_asset = generate_address(&env);
+    let result = h
+        .curve
+        .try_initialize(&fake_token, &fake_asset, &default_params(), &attacker, &0i128);
+    assert!(result.is_err());
 
-    // Cannot exceed cap
-    assert!(client
-        .try_buy(&buyer, &1i128, &i128::MAX, &u64::MAX)
-        .is_err());
+    let after = h.curve.get_curve_info();
+    assert_eq!(after.admin, before.admin);
+    assert_eq!(after.token_id, before.token_id);
+    assert_eq!(after.reserve_asset, before.reserve_asset);
+    assert_eq!(after.fee_rate, before.fee_rate);
+    assert_eq!(after.reserve, before.reserve);
+    assert_eq!(after.tokens_sold, before.tokens_sold);
 }
 
 #[test]
-fn test_reserve_ratio_query() {
+fn test_defect_small_buy_cannot_cost_zero() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
+    let h = deploy_curve(&env);
     let buyer = generate_address(&env);
+    fund_trader(&h, &buyer, 100 * SCALE);
 
-    // Initial reserve ratio should be 0
-    let ratio_before = client.get_reserve_ratio();
-    assert_eq!(ratio_before, 0);
-
-    // After a buy, reserve ratio should be positive
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    let ratio_after = client.get_reserve_ratio();
-    assert!(ratio_after > 0);
-}
-
-#[test]
-fn test_buy_and_sell_price_queries() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    let price_before = client.get_price();
-    let buy_price = client.get_buy_price();
-    let sell_price = client.get_sell_price();
-
-    assert_eq!(price_before, buy_price);
-    assert_eq!(buy_price, sell_price);
-
-    // After a buy, prices should increase
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    let price_after = client.get_price();
-    assert!(price_after > price_before);
-}
-
-#[test]
-fn test_get_curve_state_complete() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    client.set_fee_rate(&500i128);
-    client.set_cap(&10000i128);
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-
-    let state = client.get_curve_info();
-
-    assert_eq!(state.fee_rate, 500);
-    assert_eq!(state.cap, 10000);
-    assert!(!state.graduated);
-    assert_eq!(state.tokens_sold, 1000);
-    assert!(state.admin_fees > 0);
-}
-
-// Property tests for curve invariants
-
-#[test]
-fn test_reserve_always_non_negative() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    for _ in 0..5 {
-        client.buy(&trader, &100i128, &i128::MAX, &u64::MAX);
-        assert!(client.get_reserve() >= 0);
-    }
-}
-
-#[test]
-fn test_tokens_sold_never_decreases_on_buy() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    let mut prev_tokens = 0;
-    for _ in 1..=5 {
-        client.buy(&trader, &100i128, &i128::MAX, &u64::MAX);
-        let tokens = client.get_tokens_sold();
-        assert_eq!(tokens, prev_tokens + 100);
-        prev_tokens = tokens;
-    }
-}
-
-#[test]
-fn test_price_increases_monotonically_on_buys() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    let mut prev_price = client.get_price();
-    for _ in 0..5 {
-        client.buy(&buyer, &100i128, &i128::MAX, &u64::MAX);
-        let price = client.get_price();
-        assert!(price > prev_price);
-        prev_price = price;
-    }
-}
-
-#[test]
-fn test_buy_sell_symmetry_without_fees() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    // Fee rate 0 for exact symmetry
-    client.set_fee_rate(&0i128);
-
-    let initial_reserve = client.get_reserve();
-    let buy_cost = client.buy(&trader, &1000i128, &i128::MAX, &u64::MAX);
-    let reserve_after_buy = client.get_reserve();
-
-    // Reserve should increase by buy_cost
-    assert_eq!(reserve_after_buy - initial_reserve, buy_cost);
-
-    // Sell all
-    let sell_payout = client.sell(&trader, &1000i128, &0i128, &u64::MAX);
-
-    // With no fees, payout should equal buy cost
-    assert_eq!(sell_payout, buy_cost);
-
-    let final_reserve = client.get_reserve();
-    assert_eq!(final_reserve, initial_reserve);
-}
-
-#[test]
-fn test_admin_fees_never_exceed_total_traded() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    client.set_fee_rate(&500i128); // 5% fee
-
-    let mut total_bought = 0i128;
-    for _ in 0..5 {
-        total_bought += 1000;
-        client.buy(&trader, &1000i128, &i128::MAX, &u64::MAX);
-    }
-
-    // Fees should be less than total amount bought (since they're deducted from costs, not added)
-    let fees = client.get_admin_fees();
-    assert!(fees >= 0);
-    assert!(fees < total_bought);
-}
-
-#[test]
-fn test_graduated_flag_prevents_buys() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    client.set_cap(&1000i128);
-
-    // Fill the cap
-    client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
-    assert!(client.is_graduated());
-
-    // Further buys should fail
-    assert!(client
-        .try_buy(&buyer, &1i128, &i128::MAX, &u64::MAX)
-        .is_err());
-}
-
-#[test]
-fn test_market_cap_is_consistent_with_price_and_supply() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let buyer = generate_address(&env);
-
-    client.buy(&buyer, &500i128, &i128::MAX, &u64::MAX);
-
-    let info = client.get_curve_info();
-    let expected_market_cap = info.price * info.tokens_sold / 10_000_000;
-    assert_eq!(info.market_cap, expected_market_cap);
-}
-
-#[test]
-fn test_reserve_equals_sum_of_costs_minus_fees() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_id, client) = deploy_curve(&env);
-    let trader = generate_address(&env);
-
-    client.set_fee_rate(&1000i128); // 10% fee
-
-    // Make multiple buys and track costs
-    let cost1 = client.buy(&trader, &100i128, &i128::MAX, &u64::MAX);
-    let reserve1 = client.get_reserve();
-    let fees1 = client.get_admin_fees();
-
-    // The owed amount (cost + fee) should be cost1
-    // Reserve should be cost1 - fees1
-    assert_eq!(reserve1 + fees1, cost1);
-
-    let cost2 = client.buy(&trader, &100i128, &i128::MAX, &u64::MAX);
-    let reserve2 = client.get_reserve();
-    let fees2 = client.get_admin_fees();
-
-    // Same invariant should hold
-    assert_eq!(reserve2 + fees2, cost1 + cost2);
+    let cost = h.curve.buy(&buyer, &1i128, &i128::MAX, &u64::MAX);
+    assert!(cost > 0);
+    assert_eq!(h.xlm.balance(&h.curve_id), cost);
+    assert_eq!(h.token.balance_of(&buyer), 1);
 }

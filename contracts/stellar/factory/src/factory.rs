@@ -4,23 +4,35 @@ use soroban_sdk::{
 
 use crate::error::ContractError;
 
+/// TTL extension constants (~30 days at ~5s per ledger).
+const DAY_IN_LEDGERS: u32 = 17_280;
+const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const INSTANCE_LIFETIME_THRESHOLD: u32 = INSTANCE_BUMP_AMOUNT - DAY_IN_LEDGERS;
+const PERSISTENT_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = PERSISTENT_BUMP_AMOUNT - DAY_IN_LEDGERS;
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveParams {
-    /// Current price of the first token unit, in 1/SCALE precision.
-    pub initial_price: i128,
-    /// Growth steepness of the exponential curve, scaled by the same factor.
-    pub steepness: i128,
-    /// Target reserve the launcher intends the curve to eventually hold.
-    pub reserve_target: i128,
+    /// Virtual reserve of the reserve asset (e.g. XLM in stroops). Must be > 0.
+    pub virtual_xlm_reserve: i128,
+    /// Virtual reserve of the token (in base units). Must be > `curve_supply`.
+    pub virtual_token_reserve: i128,
+    /// Maximum tokens that can be sold on the curve (in base units). Must be > 0.
+    pub curve_supply: i128,
 }
+
+/// Maximum allowed immutable fee rate in basis points (100 bps = 1%).
+const MAX_FEE_RATE_BPS: i128 = 100;
 
 /// Everything needed to forge a new token through
 /// [`FactoryContract::create_token`].
 ///
 /// The caller supplies only metadata and curve configuration. The factory
-/// deploys the token and bonding curve contracts itself, so the caller never
-/// handles contract addresses directly.
+/// deploys the token and bonding curve contracts itself, makes the curve the
+/// token's permanent admin (so the creator cannot mint, seize, pause, revoke,
+/// attach hooks, or upgrade), and sets the immutable curve fee once at creation
+/// (hard-capped at 1%).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateTokenParams {
@@ -38,6 +50,8 @@ pub struct CreateTokenParams {
     pub description: String,
     /// Bonding curve parameters for the token's curve contract.
     pub curve_params: CurveParams,
+    /// Immutable curve trading fee in basis points (0-100, i.e. 0%-1%).
+    pub fee_rate: i128,
 }
 
 /// Maximum byte length of a validated token name or symbol, mirroring the
@@ -79,7 +93,20 @@ pub struct TokenInfo {
     pub created_at: u64,
 }
 
-/// A registry for the tokens created through this factory.
+/// A registry and deployer for tokens and bonding curves created through ForgeX.
+///
+/// ## Factory Admin Powers (Explicit Trust Boundary)
+/// The factory admin can ONLY:
+/// 1. `set_token_wasm` / `set_curve_wasm`: change the WASM hashes used for
+///    *future* `create_token` deployments. Already-deployed tokens and curves
+///    are completely unaffected.
+/// 2. `remove_token`: remove a token record from the factory's on-chain
+///    registry index. The deployed token and curve contracts keep working and
+///    holders can always sell.
+/// 3. `set_admin`: transfer the factory admin role to another existing address.
+///
+/// Neither the factory admin nor the token creator can mint, burn, seize,
+/// pause, revoke, upgrade, or change fees on any already-deployed token/curve.
 #[contract]
 pub struct FactoryContract;
 
@@ -96,6 +123,7 @@ impl FactoryContract {
         admin: Address,
         token_wasm_hash: BytesN<32>,
         curve_wasm_hash: BytesN<32>,
+        reserve_asset: Address,
     ) -> Result<(), ContractError> {
         if env.storage().instance().has(&"admin") {
             return Err(ContractError::AlreadyInitialized);
@@ -107,7 +135,16 @@ impl FactoryContract {
         env.storage()
             .instance()
             .set(&"curve_wasm", &curve_wasm_hash);
+        env.storage()
+            .instance()
+            .set(&"reserve_asset", &reserve_asset);
+        Self::extend_instance_ttl(&env);
         Ok(())
+    }
+
+    /// Returns the default reserve asset address (XLM SAC) configured on the factory.
+    pub fn get_reserve_asset(env: Env) -> Address {
+        env.storage().instance().get(&"reserve_asset").unwrap()
     }
 
     /// Returns the current factory admin. Publicly queryable.
@@ -133,6 +170,7 @@ impl FactoryContract {
         let admin = Self::read_admin(&env);
         admin.require_auth();
         env.storage().instance().set(&"token_wasm", &wasm_hash);
+        Self::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -142,6 +180,7 @@ impl FactoryContract {
         let admin = Self::read_admin(&env);
         admin.require_auth();
         env.storage().instance().set(&"curve_wasm", &wasm_hash);
+        Self::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -161,6 +200,7 @@ impl FactoryContract {
             return Err(ContractError::InvalidAdminAddress);
         }
         env.storage().instance().set(&"admin", &new_admin.clone());
+        Self::extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "AdminChanged"), admin, new_admin.clone()),
             (),
@@ -201,20 +241,26 @@ impl FactoryContract {
         let curve_wasm: BytesN<32> = env.storage().instance().get(&"curve_wasm").unwrap();
         let nonce = Self::next_nonce(&env);
 
-        // Deploy the token shell (no constructor args — the network rejects
-        // address-bearing constructors passed through a cross-contract
-        // `deploy_v2`) and initialize it for the new token with the creator
-        // as token admin (mint/burn authority).
+        // Deploy both contracts first so `curve_id` is known before initializing
+        // the token. Making `curve_id` the token's permanent admin guarantees
+        // that only the curve can mint/burn (on real buys/sells) and that the
+        // creator can never call `admin_transfer`, `set_paused`,
+        // `set_authorized`, `set_transfer_hook`, or `upgrade`.
         let token_id: Address = env
             .deployer()
             .with_current_contract(Self::salt(&env, nonce, 0x01))
             .deploy_v2(token_wasm, ());
+        let curve_id: Address = env
+            .deployer()
+            .with_current_contract(Self::salt(&env, nonce, 0x02))
+            .deploy_v2(curve_wasm, ());
+
         env.invoke_contract::<()>(
             &token_id,
             &Symbol::new(&env, "initialize"),
             soroban_sdk::vec![
                 &env,
-                creator.clone().into_val(&env),
+                curve_id.clone().into_val(&env),
                 params.name.clone().into_val(&env),
                 params.symbol.clone().into_val(&env),
                 params.decimals.into_val(&env),
@@ -222,22 +268,20 @@ impl FactoryContract {
             ],
         );
 
-        // Deploy the curve (no constructor) and initialize it for the new
-        // token with the creator as curve admin (fee/limit authority).
-        let curve_id: Address = env
-            .deployer()
-            .with_current_contract(Self::salt(&env, nonce, 0x02))
-            .deploy_v2(curve_wasm, ());
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
         env.invoke_contract::<()>(
             &curve_id,
             &Symbol::new(&env, "initialize"),
             soroban_sdk::vec![
                 &env,
                 token_id.clone().into_val(&env),
+                reserve_asset.into_val(&env),
                 params.curve_params.clone().into_val(&env),
                 creator.clone().into_val(&env),
+                params.fee_rate.into_val(&env),
             ],
         );
+        Self::extend_instance_ttl(&env);
 
         let creator = creator.clone();
         let timestamp = env.ledger().timestamp();
@@ -281,6 +325,7 @@ impl FactoryContract {
     pub fn remove_token(env: Env, token_id: Address) -> Result<(), ContractError> {
         let admin = Self::read_admin(&env);
         admin.require_auth();
+        Self::extend_instance_ttl(&env);
         Registry::remove(&env, &token_id)
     }
 
@@ -391,13 +436,22 @@ impl FactoryContract {
         if params.description.len() > MAX_DESCRIPTION_LEN {
             return Err(ContractError::InvalidMetadata);
         }
-        if params.curve_params.initial_price <= 0
-            || params.curve_params.steepness <= 0
-            || params.curve_params.reserve_target < 0
+        if params.curve_params.virtual_xlm_reserve <= 0
+            || params.curve_params.virtual_token_reserve <= 0
+            || params.curve_params.curve_supply <= 0
+            || params.curve_params.curve_supply >= params.curve_params.virtual_token_reserve
+            || params.curve_params.curve_supply > params.max_supply
+            || !(0..=MAX_FEE_RATE_BPS).contains(&params.fee_rate)
         {
             return Err(ContractError::InvalidCurveParams);
         }
         Ok(())
+    }
+
+    fn extend_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 }
 
@@ -415,9 +469,19 @@ impl Registry {
             .unwrap_or(Vec::new(env));
         tokens.push_back(info);
         env.storage().persistent().set(&"tokens", &tokens);
+        env.storage().persistent().extend_ttl(
+            &"tokens",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         let count: u64 = env.storage().persistent().get(&"count").unwrap_or(0);
         let new_count = count.checked_add(1).expect("factory: token count overflow");
         env.storage().persistent().set(&"count", &new_count);
+        env.storage().persistent().extend_ttl(
+            &"count",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
     }
 
     /// Returns every registered token, in creation order.
@@ -482,10 +546,20 @@ impl Registry {
         let index = index.ok_or(ContractError::TokenNotFound)?;
         tokens.remove(index);
         env.storage().persistent().set(&"tokens", &tokens);
+        env.storage().persistent().extend_ttl(
+            &"tokens",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         let count: u64 = env.storage().persistent().get(&"count").unwrap_or(0);
         env.storage()
             .persistent()
             .set(&"count", &count.saturating_sub(1));
+        env.storage().persistent().extend_ttl(
+            &"count",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         Ok(())
     }
 

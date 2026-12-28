@@ -51,7 +51,7 @@ export class ForgeXClient {
     creator: string,
     params: CreateTokenParams,
     options: InvokeOptions,
-  ): Promise<{ tokenId: string; curveId: string }> {
+  ): Promise<{ tokenId: string; curveId: string; hash: string }> {
     return this.factory(factoryId).createToken(creator, params, options)
   }
 

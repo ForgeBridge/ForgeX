@@ -11,5 +11,5 @@ mod test;
 
 pub use error::TokenError;
 pub use metadata::TokenMetadata;
-pub use token::TokenContract;
+pub use token::{TokenContract, TokenContractClient};
 pub use upgrade::InterfaceVersion;
