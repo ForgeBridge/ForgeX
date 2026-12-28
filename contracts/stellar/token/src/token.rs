@@ -6,6 +6,13 @@ use crate::error::TokenError;
 use crate::metadata::TokenMetadata;
 use crate::upgrade::InterfaceVersion;
 
+/// TTL extension constants (~30 days at ~5s per ledger).
+const DAY_IN_LEDGERS: u32 = 17_280;
+const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const INSTANCE_LIFETIME_THRESHOLD: u32 = INSTANCE_BUMP_AMOUNT - DAY_IN_LEDGERS;
+const PERSISTENT_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = PERSISTENT_BUMP_AMOUNT - DAY_IN_LEDGERS;
+
 #[contract]
 pub struct TokenContract;
 
@@ -35,6 +42,7 @@ impl TokenContract {
         }
         InterfaceVersion::initialize(&env);
         TokenMetadata::save(&env, admin, name, symbol, decimals, max_supply);
+        Self::extend_instance_ttl(&env);
     }
 
     /// Returns the deployed interface and implementation version. Useful for
@@ -48,6 +56,7 @@ impl TokenContract {
     /// existing stored interface.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
         crate::upgrade::upgrade(&env, new_wasm_hash);
+        Self::extend_instance_ttl(&env);
     }
 
     /// Mints `amount` tokens to `to`. Admin only.
@@ -112,6 +121,7 @@ impl TokenContract {
         let admin = TokenMetadata::admin(&env);
         admin.require_auth();
         Self::write_paused(&env, paused);
+        Self::extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "set_paused"), admin, paused), ());
         Ok(())
@@ -140,6 +150,7 @@ impl TokenContract {
             }
         }
         Self::write_transfer_hook(&env, hook.clone());
+        Self::extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "set_transfer_hook"), admin, hook.clone()),
             (),
@@ -239,6 +250,7 @@ impl TokenContract {
             return Err(TokenError::UnauthorizedError);
         }
         TokenMetadata::set_admin(&env, new_admin.clone());
+        Self::extend_instance_ttl(&env);
         env.events()
             .publish((Symbol::new(&env, "set_admin"), admin, new_admin), ());
         Ok(())
@@ -481,6 +493,12 @@ impl TokenContract {
     fn write_authorized(env: &Env, id: &Address, authorized: bool) {
         let key = (Symbol::new(env, "authorized"), id.clone());
         env.storage().persistent().set(&key, &authorized);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Self::extend_instance_ttl(env);
     }
 
     fn ensure_not_paused(env: &Env) -> Result<(), TokenError> {
@@ -511,6 +529,12 @@ impl TokenContract {
 
     fn write_balance(env: &Env, addr: &Address, amount: i128) {
         env.storage().persistent().set(addr, &amount);
+        env.storage().persistent().extend_ttl(
+            addr,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Self::extend_instance_ttl(env);
     }
 
     fn try_receive_balance(env: &Env, addr: &Address, amount: i128) -> Result<(), TokenError> {
@@ -548,9 +572,13 @@ impl TokenContract {
     /// Writes the total supply. Callers must keep this consistent with the sum of
     /// all balances; no cross-check is performed.
     pub fn write_total_supply(env: &Env, amount: i128) {
-        env.storage()
-            .persistent()
-            .set(&Symbol::new(env, "total_supply"), &amount);
+        let key = Symbol::new(env, "total_supply");
+        env.storage().persistent().set(&key, &amount);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
     }
 
     /// Reads the allowance `spender` may spend from `from`, defaulting to zero
@@ -591,5 +619,17 @@ impl TokenContract {
     ) {
         let key = (from.clone(), spender.clone());
         env.storage().persistent().set(&key, &amount);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Self::extend_instance_ttl(env);
+    }
+
+    fn extend_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 }
