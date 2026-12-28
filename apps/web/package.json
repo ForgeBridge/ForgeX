@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@forgex/sdk": "*",
+    "@forgex/sdk-evm": "*",
     "@privy-io/chains": "^0.6.0",
     "@privy-io/react-auth": "^3.42.0",
 
