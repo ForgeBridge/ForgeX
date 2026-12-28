@@ -200,16 +200,14 @@ export function TokenCard({
             </div>
           )}
 
-          <Link
-            href={href}
-            onClick={(e) => {
-              e.stopPropagation()
+          <span
+            onClick={() => {
               sound.playClick()
             }}
-            className="ml-3 shrink-0 px-2.5 py-1 rounded bg-primary/10 hover:bg-primary text-primary hover:text-primary-foreground font-semibold text-xs transition-colors"
+            className="ml-3 shrink-0 px-2.5 py-1 rounded bg-primary/10 group-hover:bg-primary text-primary group-hover:text-primary-foreground font-semibold text-xs transition-colors"
           >
             Trade
-          </Link>
+          </span>
         </div>
       </motion.div>
     </Link>

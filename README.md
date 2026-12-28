@@ -1,517 +1,137 @@
-# ⚒️ ForgeX
+# ForgeX — Non-Ruggable Bonding Curve Launchpad on Stellar
 
-> **Forge your token. Trade on the curve. Built on Stellar.**
+> **Unaudited, testnet only.** Do not use with real funds or mainnet accounts.
 
-ForgeX is an open-source **token launchpad on the Stellar blockchain**, powered by **Soroban smart contracts**. Anyone can create, trade, and discover tokens through an **exponential bonding curve AMM** — no upfront liquidity required. Every token starts as a fair launch: price rises along a deterministic exponential curve as supply is sold, and any holder can sell back into the reserve at any time.
-
-**Deployed frontend:** https://forgex.pxxl.click/
-
-**Testnet contracts:**
-- Factory: `CBFMYDQDRJGOXYRKBDBBS2LQTAHHYYXUDAPGZVZJ2MEYJWHT3RGUSEJP` → [StellarExpert](https://stellar.expert/explorer/testnet/contract/CBFMYDQDRJGOXYRKBDBBS2LQTAHHYYXUDAPGZVZJ2MEYJWHT3RGUSEJP)
-- Bonding Curve: `CD7Q2RTRO7L2TC4WJSNVNONIWZFHVGAZGEXFI4INEK4QMEJ3JO3K4FRN` → [StellarExpert](https://stellar.expert/explorer/testnet/contract/CD7Q2RTRO7L2TC4WJSNVNONIWZFHVGAZGEXFI4INEK4QMEJ3JO3K4FRN)
-- Token (`FDEMO`): `CBYT6KPTULCXJSYIEUTWZJKKWF6B7S7SZIJRZCKSO4H5QSE5ZKQ2E6OI` → [StellarExpert](https://stellar.expert/explorer/testnet/contract/CBYT6KPTULCXJSYIEUTWZJKKWF6B7S7SZIJRZCKSO4H5QSE5ZKQ2E6OI)
+ForgeX is a Soroban smart-contract token launchpad on **Stellar Testnet** where every token launches on a constant-product bonding curve backed by real native XLM (via the Stellar Asset Contract), and the **bonding curve contract itself is the permanent token admin**. Creators cannot mint extra supply, seize holder tokens, pause transfers, freeze accounts, attach malicious hooks, upgrade the token, or raise trading fees after launch.
 
 ---
 
-## Table of Contents
+## Problem
 
-- [Highlights](#highlights)
-- [How It Works — The Bonding Curve](#how-it-works--the-bonding-curve)
-- [System Architecture](#system-architecture)
-- [Project Structure](#project-structure)
-- [Smart Contracts](#smart-contracts)
-  - [Token Contract](#1-token-contract-sep-41)
-  - [Factory Contract](#2-factory-contract)
-  - [Bonding Curve Contract](#3-bonding-curve-contract)
-  - [Contract Events](#contract-events)
-- [TypeScript SDK (`@forgex/sdk`)](#typescript-sdk-forgexsdk)
-- [Frontend (`apps/web`)](#frontend-appsweb)
-- [Scripts](#scripts)
-- [Quick Start](#quick-start)
-- [Configuration / Environment Variables](#configuration--environment-variables)
-- [Testing](#testing)
-- [CI / CD](#ci--cd)
-- [Documentation](#documentation)
-- [Roadmap](#roadmap)
-- [License](#license)
+Most bonding-curve token launchpads let token creators retain admin keys or mutable curve parameters. A malicious creator can mint unlimited tokens, pause selling, freeze holders, set 100% sell fees, or drain reserves—trapping buyers in a honeypot.
+
+## Who It Is For (Unvalidated Hypothesis)
+
+*Note: We have not yet onboarded external users or measured traction. The target user below is an unvalidated hypothesis.*
+
+- **Hypothesis:** Independent Stellar community builders and hackathon/ecosystem project launchers who want to launch a tradeable token with zero upfront liquidity while giving buyers an on-chain, verifiable guarantee that the creator cannot rug the token or block exits.
+- **Traders / early buyers** who want to inspect a single on-chain "Creator Powers" panel (`token.metadata().admin == curve_id`, immutable fee <= 1%, real XLM reserve) before buying.
 
 ---
 
-## Highlights
+## What Was Broken (Confirmed Before Fixing)
 
-| Capability | Description |
-|---|---|
-| **Zero-liquidity launch** | Tokens launch instantly with no upfront liquidity provision |
-| **Fair pricing** | Price is a deterministic exponential function of supply — no humans, no price manipulation |
-| **Instant liquidity** | The bonding curve itself *is* the reserve; buy and sell any time |
-| **Slippage & deadline guards** | `max_cost` / `min_payout` slippage limits + transaction deadlines on every trade |
-| **Reentrancy protection** | A reentrancy guard blocks recursion during liquidity operations |
-| **SEP-41 compatible token** | Standard Stellar token interface: mint, burn, transfer, approve, balance, allowance |
-| **Admin-controlled safety** | Pause/unpause, fee rate (bps), buy/sell limits, supply cap, contract upgrade |
-| **Rich events** | Structured `Buy`, `Sell`, `TokenCreated`, `AdminChanged`, and curve-admin events for indexers |
-| **Live deployment** | Frontend deployed at https://forgex.pxxl.click (Testnet) |
+Before the hackathon work on this branch, a code audit and failing-test suite (`4c6a52c`) confirmed eight critical defects:
+
+1. **`BondingCurveContract::initialize` had no re-init guard or auth** — anyone could re-initialize a live curve and overwrite `admin`, `token_id`, and wipe `reserve` and `tokens_sold`.
+2. **`buy` and `sell` moved no XLM and minted/burned no tokens** — they only updated storage counters.
+3. **Token admin was the creator, not the curve** — the creator could call `admin_transfer` (seize tokens), `set_paused`, `set_authorized` (freeze holders), `set_transfer_hook`, or `upgrade`.
+4. **Curve admin could set a 100% fee (`10,000 bps`) and sell limits that blocked all exits.**
+5. **Exponential curve math fed raw 7-decimal units into `e^x` and truncated Taylor series at 20 terms** — causing extreme underpricing (~96.5% off at 30 whole tokens).
+6. **Small buys rounded to 0 cost** — callers could buy tokens for 0 stroops.
+7. **Storage TTL extensions were missing** across all three Soroban contracts.
+8. **Frontend faked results** — `BuyForm` and `SellForm` reported `simulated_buy_tx`/`simulated_sell_tx`, `CreateTokenForm` invented random `C...` IDs, `TokenCard` used `Math.random()` progress, `PriceChart` synthesized demo data, and `dashboard` + `token/[id]` rendered hardcoded mock positions and trades.
 
 ---
 
-## How It Works — The Bonding Curve
+## What Is New
 
-ForgeX is a "fair-launch" model. There is **no liquidity pool** in the traditional sense — instead, the bonding curve contract is the market itself:
+### 1. Real Constant-Product Market (`contracts/stellar/bonding-curve`)
+- **Virtual-reserve constant-product curve:** $(X_0 + R)(Y_0 - S) \ge X_0 Y_0$, pure checked `i128` integer math (fails closed on overflow; never truncates silently).
+- **Rounding & zero-trade protection:** Buy cost and fees round **up** (`ceil_div`); sell payout rounds **down** (`floor_div`). Zero-cost buys and zero-payout sells are rejected.
+- **Real asset transfers:** Stores `reserve_asset` (Testnet native XLM SAC by default). `buy` transfers `cost + fee` from buyer to curve and mints tokens to buyer. `sell` burns tokens from seller and transfers `payout - fee` from curve to seller. `withdraw_fees` transfers real XLM and verifies `contract_balance - amount >= reserve` so the reserve can never be touched.
+- **Re-initialization guard & 30-day storage TTL extensions** on instance and persistent keys across `token`, `bonding-curve`, and `factory`.
 
-```
-┌────────────────────────────────────────────────────────────────────┐
-│                          BONDING CURVE  (An AMM without pools)     │
-│                                                                    │
-│                          P(S) = P₀ × e^(k × S)                     │
-│                                                                    │
-│   Price                                                            │
-│     ▲                                                              │
-│     │                           ╱                                  │
-│     │                         ╱                                    │
-│     │                       ╱   ← price grows exponentially        │
-│     │                     ╱                                        │
-│     │                   ╱                                          │
-│     │                 ╱       BUY:  you pay cost, mint new tokens  │
-│     │               ╱            └─ reserve += cost                │
-│     │             ╱      SELL:  you return tokens, get payout      │
-│     │           ╱            └─ reserve -= payout                  │
-│     │         ╱                                                    │
-│     │   P₀   ●╱──────────────────────────────────────────────      │
-│     └────────┴──────────────────────────────────────────────▶      │
-│                                 Supply sold (S)                    │
-│                                                                    │
-└────────────────────────────────────────────────────────────────────┘
-```
+**Default Curve Schedule** (`virtual_xlm_reserve = 2,000 XLM`, `virtual_token_reserve = 1,000,000,000`, `curve_supply = 800,000,000`, 7 decimals):
 
-### The Math
+| Tokens Sold | % of Curve Supply | Spot Price (XLM / token) | Total XLM Raised |
+|---:|---:|---:|---:|
+| 0 | 0.0% | 0.00000200 | 0.00 XLM |
+| 100,000,000 | 12.5% | 0.00000247 | 222.22 XLM |
+| 200,000,000 | 25.0% | 0.00000313 | 500.00 XLM |
+| 400,000,000 | 50.0% | 0.00000556 | 1,333.33 XLM |
+| 600,000,000 | 75.0% | 0.00001250 | 3,000.00 XLM |
+| 700,000,000 | 87.5% | 0.00002222 | 4,666.67 XLM |
+| 800,000,000 | 100.0% | 0.00005000 | 8,000.00 XLM |
 
-Soroban has no floating point, so all arithmetic is **fixed-point scaled by `SCALE = 10^7`**. `e^x` is computed with a **Taylor series approximation (up to 20 terms)**.
+### 2. Creator Cannot Rug (`contracts/stellar/factory`, `token`, `bonding-curve`)
+- **Curve is the permanent token admin:** `FactoryContract::create_token` deploys both contracts first, then initializes the token with `admin = curve_id`.
+- **Token `mint` authorization:** Requires only `admin.require_auth()` (matching SEP-41). Because the immutable curve is the sole admin and only calls `mint(buyer, amount_out)` inside `buy()` after enforcing `buyer.require_auth()` and collecting payment, no unsolicited minting is possible.
+- **No rug paths:** The curve exposes no path to `admin_transfer`, `set_paused`, `set_authorized`, `set_transfer_hook`, `set_admin`, or `upgrade`.
+- **Immutable <= 1% fee:** `fee_rate` is passed once at creation (`0..=100` bps). `set_fee_rate`, `set_buy_limits`, `set_sell_limits`, and `set_cap` have been removed. Selling is always possible while a holder has tokens.
 
-| Quantity | Formula |
-|---|---|
-| Token price at supply S | `P(S) = P₀ × e^(k×S)` where `P₀` = initial price, `k` = steepness |
-| Cost to buy from S₁ → S₂ | `Cost = (P₀/k) × (e^(k×S₂) − e^(k×S₁))` |
-| Payout selling S₂ → S₁ | `Payout = Cost(S₂ → S₁)` — the curve is **reversible** |
-| Market cap | `price × tokens_sold` |
-| Reserve ratio | `reserve / market_cap` (0 ⇒ empty, 1 ⇒ fully backed) |
+### 3. Real Frontend & SDK (`packages/sdk`, `apps/web`)
+- Deleted every simulated/mock path listed above.
+- Wired `@stellar/freighter-api` signing, real Horizon XLM balance reads, and one-click Testnet Friendbot funding.
+- Token page reads live on-chain state from Soroban RPC and displays a **Creator Powers** verification panel (`token.metadata().admin == curve_id`, immutable fee, reserve balance, unclaimed fees).
 
-**Default curve parameters** (used by the frontend):
+---
 
-| Parameter | Value | Meaning |
+## Live Stellar Testnet Deployment
+
+| Item | ID / Hash | Explorer |
 |---|---|---|
-| `initial_price` | `100` (± `SCALE`) | 0.00001 XLM / token |
-| `steepness` | `1` (± `SCALE`) | Gentle exponential rise |
-| `reserve_target` | `500_000` XLM | Informational graduation target |
-| `max_supply` | `1_000_000_000` | Max mintable supply |
-
-The exponential curve means **early buyers pay the least** and later buyers pay more — a "fair launch" where the community drives price discovery.
-
----
-
-## System Architecture
-
-```
-┌───────────────────────────────────────────────────────────────────────────┐
-│                             FRONTEND (Next.js 14)                         │
-│  apps/web  ──  React 18 · TypeScript · Tailwind · zustand · Freighter     │
-│                                                                           │
-│   ┌────────────┐  ┌──────────────┐  ┌─────────────────┐  ┌───────────────┐ 
-│   │ Token Feed │  │ Create Token │  │ Token Detail    │  │ Wallet (via  │ │
-│   │ (/, sort)  │  │ (/create)    │  │ (/token/[id])   │  │ Freighter)   │ │
-│   └────────────┘  └──────────────┘  └──┬──────────────┘  └───────────────┘ │
-│                                        │  ├ PriceChart (lightweight-charts)│
-│                                        │  ├ TradePanel (Buy / Sell)        │
-│                                        │  ├ Slippage · QuotePreview        │
-│                                        │  └ Stats · Recent Trades          │
-│                                        │                                    │
-│   Every route talks through the SDK ───┼─────────────────────────────────   │
-└────────────────────────────────────┬────────────────────────────────────────┘
-                                     │  @forgex/sdk (TypeScript)
- ┌───────────────────────────────────▼──────────────────────────────────────┐
- │                         TYPESCRIPT SDK (packages/sdk)                     │
- │                                                                           │
- │  ForgeXClient ── orchestrates: TokenClient · FactoryClient · CurveClient   │
- │  SorobanClient ── build ▸ simulate ▸ assemble-auth ▸ sign ▸ submit ▸ wait  │
- │  abi.ts · utils.ts ── ScVal encode/decode + amount/address formatting      │
- └───────────────────────────────────┬────────────────────────────────────────┘
-                                     │ Soroban RPC (testnet / mainnet)
- ┌───────────────────────────────────▼──────────────────────────────────────┐
- │                          STELLAR / SOROBAN LAYER                          │
- │                                                                           │
- │  ┌────────────────────────────┐     ┌──────────────────────────────────┐  │
- │  │   FACTORY (singleton)      │     │   BONDING CURVE  (per token)     │  │
- │  │   · registry of tokens     │     │   · exponential AMM state        │  │
- │  │   · admin ownership        │◄────│   · reserve · fees · cap         │  │
- │  │   · TokenCreated event     │     │   · Buy / Sell · guards          │  │
- │  └──────────────┬─────────────┘     └──────────────┬───────────────────┘  │
- │                 │                                  │                      │
- │                 │   registers (token_id, curve_id) │                      │
- │                 └──────────────┐                   │                      │
- │                       ┌────────▼───────────────────▼─────────┐            │
- │                       │         TOKEN (SEP-41, per token)    │            │
- │                       │  mint · burn · transfer · approve    │            │
- │                       │  pause · upgrade · balanceOf         │            │
- │                       └─────────────────────────────────────┘            │
- └───────────────────────────────────────────────────────────────────────────┘
-```
-
-**Layered flow on a buy:**
-
-1. User clicks **Buy** in the frontend with a `max_cost` slippage limit and deadline.
-2. `apps/web` → `@forgex/sdk` `ForgeXClient` → `BondingCurveClient.buy(...)`.
-3. `SorobanClient` builds + simulates the transaction, assembles auth, asks **Freighter** to sign, submits to the Soroban RPC, and waits for settlement.
-4. The curve contract mints/transfers tokens via the token contract, credits the reserve, emits a `Buy` event, and updates `tokens_sold`/`price`.
+| **Factory Contract** | `CAKCHXHZTBWS4R7FWT23MXZV2XPUAWSJLTDLIH4YA7BKAZFMLQVDQ3U3` | [StellarExpert](https://stellar.expert/explorer/testnet/contract/CAKCHXHZTBWS4R7FWT23MXZV2XPUAWSJLTDLIH4YA7BKAZFMLQVDQ3U3) |
+| **Native XLM SAC (Testnet)** | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | [StellarExpert](https://stellar.expert/explorer/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC) |
+| **Token WASM Hash** | `3ddb21824e8940bd89cb0a6d6b1de2fa439851764578b65dc785591762aa88d6` | [Tx `7edc333a`](https://stellar.expert/explorer/testnet/tx/7edc333a12edb1543a0c1871e9ac96a82b19d7b77edcb795ee3e9694ce11d7c3) |
+| **Curve WASM Hash** | `1cfbd9e399636829d6af4995893c0e28dfa49a320d6058d4d97ee3d22426a82f` | [Tx `83c52f61`](https://stellar.expert/explorer/testnet/tx/83c52f61eb06466a9d4e11289f3d57257ab58f39217a0bb815040cbffcc4f717) |
+| **Factory Deploy** | `cbe42612140424d8afc8e889e6fc4fd705e523351c0da09482e3ad05097aeafc` | [StellarExpert](https://stellar.expert/explorer/testnet/tx/cbe42612140424d8afc8e889e6fc4fd705e523351c0da09482e3ad05097aeafc) |
+| **Factory Initialize** | `752d23c56648211e405f06c152f912aa2215c0d5dc90a59a2b0e7e741210742e` | [StellarExpert](https://stellar.expert/explorer/testnet/tx/752d23c56648211e405f06c152f912aa2215c0d5dc90a59a2b0e7e741210742e) |
+| **Live Test Token (`ORBIT`)** | `CDN4QCOCJW5WLRGRQEWZEFT6TDQBN3QL52B5C5LIXXNMMEM2GA5SIS7U` | [StellarExpert](https://stellar.expert/explorer/testnet/contract/CDN4QCOCJW5WLRGRQEWZEFT6TDQBN3QL52B5C5LIXXNMMEM2GA5SIS7U) |
+| **Live Test Curve (`ORBIT`)** | `CD2BJZ7U3XINI6FAS3TNYFPURAFADHI3TOHTGDK2FJXWQ4DZYBHXDVBO` | [StellarExpert](https://stellar.expert/explorer/testnet/contract/CD2BJZ7U3XINI6FAS3TNYFPURAFADHI3TOHTGDK2FJXWQ4DZYBHXDVBO) |
+| **`create_token` (`ORBIT`, Wallet 1)** | `bbf50843a4d2f6ab8b44f67c88547b06ec8b6a98af4fe258d8c9aa3a0fa96434` | [StellarExpert](https://stellar.expert/explorer/testnet/tx/bbf50843a4d2f6ab8b44f67c88547b06ec8b6a98af4fe258d8c9aa3a0fa96434) |
+| **`buy` 10M `ORBIT` (Wallet 2)** | `d3afae328d66a51f7f06df3d78d054650fadaa2524607451f6f748e20256d27c` | [StellarExpert](https://stellar.expert/explorer/testnet/tx/d3afae328d66a51f7f06df3d78d054650fadaa2524607451f6f748e20256d27c) |
+| **`sell` 5M `ORBIT` (Wallet 2)** | `4053ecf2d69455f0471e3734e62e569e53265d996a97d524321f539163591e3b` | [StellarExpert](https://stellar.expert/explorer/testnet/tx/4053ecf2d69455f0471e3734e62e569e53265d996a97d524321f539163591e3b) |
 
 ---
 
-## Project Structure
+## Pre-Existing Work vs. Hackathon Work (Stellar Hacks: Full Orbit)
 
-```
-forgex/
-├── apps/
-│   └── web/                    # Next.js 14 frontend (deployed to forgex.pxxl.click)
-│       ├── src/
-│       │   ├── app/            # Routes: / , /create , /token/[id] , error/not-found
-│       │   ├── components/
-│       │   │   ├── tokens/     # TokenFeed · TokenCard · TokenAvatar · CreateTokenForm ...
-│       │   │   ├── trade/      # TradePanel · BuyForm · SellForm · PriceChart · SlippageTolerance ...
-│       │   │   ├── wallet/     # WalletConnect · NetworkMismatchBanner · NetworkBadge ...
-│       │   │   ├── ui/         # Button · Input · Modal · Toast · Spinner · ThemeToggle ...
-│       │   │   ├── layout/     # Header
-│       │   │   └── common/     # RiskDisclaimer · EnvValidationBanner
-│       │   ├── hooks/          # useWallet · useToken · useBondingCurve · useSoroban · usePolling ...
-│       │   ├── lib/            # constants · soroban · env · format · ipfs · inputGuards
-│       │   ├── styles/         # globals.css + design tokens
-│       │   └── test/           # test setup
-│       ├── tailwind.config.ts  · next.config.js · vitest.config.ts · tsconfig.json
-│
-├── contracts/                  # Smart contracts, one suite per chain
-│   ├── stellar/                # Rust / Soroban (no_std, WASM)
-│   │   ├── token/              #   SEP-41 token contract
-│   │   ├── factory/            #   Token registry / factory singleton
-│   │   └── bonding-curve/      #   Exponential AMM (bonding curve)
-│   └── evm/                    # Solidity / Foundry — Circle's Arc (EVM, USDC gas)
-│       ├── src/                #   ForgeXToken · ForgeXCurve · ForgeXFactory · proxy
-│       ├── test/               #   Foundry suite, incl. curve-math parity vectors
-│       └── script/             #   Deploy.s.sol
-│
-├── packages/
-│   ├── sdk/                    # @forgex/sdk — Stellar/Soroban client library
-│   └── sdk-evm/                # @forgex/sdk-evm — Arc/EVM client library (viem)
-│       └── src/
-│           ├── ForgeXClient.ts # Top-level convenience client
-│           ├── client.ts       # SorobanClient (RPC, simulate/invoke/sign)
-│           ├── abi.ts          # ScVal encoders/decoders
-│           ├── utils.ts        # XLM / token formatting helpers
-│           ├── contracts/      # token.ts · factory.ts · bonding-curve.ts (typed clients)
-│           └── types/          # token.ts · curve.ts · events.ts
-│
-├── scripts/                    # Shell orchestration
-│   ├── initialize.sh           # First-time setup (deps, soroban CLI, .env)
-│   ├── build-contracts.sh      # cargo build → wasm32v1-none WASM (stellar)
-│   ├── deploy-testnet.sh       # Soroban: deploy + initialize, write .env.testnet
-│   ├── deploy-mainnet.sh       # Future Soroban mainnet deployment
-│   ├── fund-testnet.sh         # Fund Soroban deployer account
-│   └── deploy-arc.sh           # Arc: forge build → test → broadcast + verify
-│
-├── docs/                       # 15 detailed docs (SDK API, deployment runbook, ADRs, ...)
-├── .github/workflows/          # contracts-ci · frontend-ci · deploy-testnet
-├── Cargo.toml                  # Rust workspace (3 contract crates)
-├── package.json                # npm workspaces (apps/*, packages/*)
-├── Architecture.md             # Full technical architecture + mainnet plan
-├── .env.example                # Required environment variables
-├── CONTRIBUTING.md
-└── LICENSE                     # MIT OR Apache-2.0
-```
+- **Pre-existing work (before 14 December 2026):** commits up to and including `9b6e587` (`2026-10-10`). This included the initial monorepo scaffold, SEP-41 token contract, initial factory registry, exponential bonding-curve accounting layer, SDK skeleton, and Next.js UI shell (with simulated trading and mock data).
+- **Hackathon work (14–29 December 2026):** commit range `9b6e587..HEAD` on branch `feat/stellar-hacks-full-orbit` (starting at `4c6a52c`). This work:
+  - Confirmed all 6 contract defects with failing tests (`4c6a52c`).
+  - Replaced exponential math with checked constant-product virtual-reserve math and wired real XLM SAC + token mint/burn + re-init guard + TTL extensions (`dda8158`, `7de9484`, `47afc13`, `aff4f0c`).
+  - Made the curve the permanent token admin, locked fees at `<= 1%`, removed creator rug setters, and added SAC invariant / 80-step randomized multi-user exit / `MockAuth` anti-rug tests (`5097c59`, `8a6d9a8`, `5b22442`, `72d1dac`).
+  - Updated `@forgex/sdk` and `apps/web`, wired Freighter + Horizon + Friendbot, deleted all simulated/mock UI paths, added the live Creator Powers panel, deployed fresh contracts to Stellar Testnet, and executed verified two-wallet Testnet trades (`c77ab8d`, `6a28eef`, `6ea2e4a`, `96a22cf`, `e06fc76`, `0c770f1`, and docs).
 
 ---
 
-## Smart Contracts
+## Run Locally
 
-All three contracts are Rust `no_std` crates targeting Stellar **Soroban** (SDK `27.0.3`), compiled to `wasm32v1-none`. Release profile is tuned for WASM: `opt-level = "z"`, LTO, panic-abort, overflow-checks on.
+### Prerequisites
+- Rust + `wasm32v1-none` target
+- Node.js 20+ and npm
+- Stellar CLI (`stellar`) for contract deployment
+- [Freighter](https://www.freighter.app/) browser extension set to **Testnet**
 
-### 1. Token Contract (SEP-41)
-
-Full-featured Stellar token, hardened against common attacks.
-
-| Entry point | Description |
-|---|---|
-| `__constructor(admin, name, symbol, decimals, max_supply)` | Runs once at deployment — **no public `initialize`**, so admin/metadata can never be re-set |
-| `mint(to, amount)` | Mint tokens (admin + recipient authorized), respects `max_supply` |
-| `burn(from, amount)` | Burn tokens (admin authorized) |
-| `transfer(from, to, amount)` | SEP-41 transfer with pause + authorization checks |
-| `transfer_from` / `approve` / `allowance` | SEP-41 approved-spender flow |
-| `balance_of` / `total_supply` / `metadata` | Public reads |
-| `paused` / `pause` / `unpause` | Emergency stop for all value-moving ops (admin) |
-| `version()` | `InterfaceVersion { interface: 1, implementation: 3 }` |
-| `upgrade(wasm_hash)` | Admin-gated implementation upgrade |
-
-Storage model & safety: instance storage for metadata, P2PKH-pattern balances, revocable authorization. Structured `TokenError` results instead of panics on invalid input.
-
-### 2. Factory Contract
-
-A **singleton registry** that tracks every forged token on-chain.
-
-| Entry point | Description |
-|---|---|
-| `initialize(admin)` | One-time admin setup (guarded by `AlreadyInitialized`) |
-| `create_token(CreateTokenParams)` | Register a token+curve pair (admin only). Validates name/symbol length (1–32B), decimals (0–255), non-negative max supply, verifies `token_id` & `curve_id` **exist** on-chain, rejects duplicates. Emits `TokenCreated` |
-| `set_admin / get_admin` | Ownership handover (new admin must exist; emits `AdminChanged`) |
-| `get_all_tokens` / `get_token` / `get_token_count` | Registry reads |
-| `get_by_name` / `get_by_symbol` / `has_token` / `has_name` / `has_symbol` | Lookups |
-| `remove` / `paginated(offset, limit)` | Admin removal + pagination |
-
-Data model — a stored `TokenInfo` record per token:
-
-```
-TokenInfo {
-  token_id, curve_id, creator, name, symbol,
-  decimals, max_supply, image_uri, description, created_at
-}
-```
-
-### 3. Bonding Curve Contract
-
-The market itself — an exponential AMM with production safety controls.
-
-| Entry point | Description |
-|---|---|
-| `initialize(token_id, curve_params, admin)` | One-time curve setup |
-| `buy(buyer, amount_out, max_cost, deadline)` | Buy `amount_out` tokens; pays `cost + fee` on top of reserve; enforces slippage `max_cost`, deadline, min/max buys, cap, and the **reentrancy guard** |
-| `sell(seller, amount_in, min_payout, deadline)` | Sell `amount_in` tokens; pays out `payout − fee` from reserve; enforces slippage `min_payout`, deadline, min/max sells, and reentrancy guard |
-| `get_price` / `get_buy_cost` / `get_sell_price` | Quote helpers (public reads) |
-| `get_reserve` / `get_tokens_sold` / `get_market_cap` / `get_reserve_ratio` | Reserve-derived state |
-| `get_curve_info()` | Full state snapshot `CurveInfo` (used by the frontend) |
-| `set_fee_rate` (bp) / `set_buy_limits` / `set_sell_limits` / `set_cap` | Admin controls (emits events) |
-| `withdraw_fees(recipient)` | Admin claims accumulated fees (accounting layer) |
-| `is_graduated` | True once `cap` is reached |
-
-Internal security: `enter()/exit()` **reentrancy guard** (`in_flight` flag), `require_auth()` on every trade and admin call, checked arithmetic (`panic` on overflow/underflow — tx fails closed).
-
-### Contract Events
-
-| Event | Emitted by | Topics → Data |
-|---|---|---|
-| `TokenCreated` | Factory | `(creator, token_id)` → full `TokenInfo` |
-| `AdminChanged` | Factory | `(old_admin, new_admin)` → `()` |
-| `Buy` | Bonding curve | `(buyer)` → `(buyer, amount_out, cost, fee, new_price, new_reserve, admin_fees)` |
-| `Sell` | Bonding curve | `(seller)` → `(seller, amount_in, payout, fee, new_price, new_reserve, admin_fees)` |
-| `WithdrawFees` | Bonding curve | `(admin)` → `(recipient, amount)` |
-| `SetFeeRate` / `SetBuyLimits` / `SetSellLimits` / `SetCap` | Bonding curve | `(admin)` → new values |
-
----
-
-## TypeScript SDK (`@forgex/sdk`)
-
-A typed, framework-agnostic client for the ForgeX contracts.
-
-```
-@forgex/sdk
-├── ForgeXClient        # One-stop: token(·) · factory(·) · bondingCurve(·) · createToken(·)
-├── SorobanClient       # RPC plumbing: read() · invoke() · getLatestLedger()
-│                        #   build ▸ simulate ▸ assemble auth ▸ sign ▸ submit ▸ poll
-├── TokenClient         # typed token entry points (mint, transfer, approve, ...)
-├── FactoryClient       # initialize · createToken · getAllTokens · getTokenCount · ...
-├── BondingCurveClient  # buy · sell · getCurveInfo · getPrice · setFeeRate · ...
-├── abi.ts              # ScVal <-> JS: i128, u32, u64, address, string, symbol, vec, bytes, ...
-└── utils.ts            # formatXLM · parseXLM · formatTokenAmount · validateAddress · ...
-```
-
-Key design points:
-
-- **Wallet-agnostic signing** — `TransactionSigner` is either a `Keypair` (bots/scripts) or a function that accepts an envelope XDR (Freighter-backed browser signing).
-- **Typed options** — `InvokeOptions { sourceAccount, signers, timeoutSeconds }` and `ReadOptions`.
-- **Structured results** — `InvokeResult { hash, status, retval, error }`.
-- **Full ABI surface** — encodes/decodes every contract argument and return value.
-- **Convenience layer** — `ForgeXClient.createToken()` bootstraps a token end-to-end.
-
----
-
-## Frontend (`apps/web`)
-
-Next.js 14 App Router frontend, styled with Tailwind + CSS-variable design tokens (light/dark via `ThemeToggle`).
-
-### Routes
-
-| Route | Purpose |
-|---|---|
-| `/` | **Token Feed** — search, sort (market cap / newest / price), paginated grid of tokens |
-| `/create` | **Create Token** — validated form → `ForgeXClient.createToken()` |
-| `/token/[id]` | **Token Detail** — stats, price chart, live buy/sell trade panel, recent trades |
-| not-found / error | Custom 404 + error + global-error pages |
-
-### Key components
-
-```
-src/components
-├── tokens/    TokenFeed · TokenGrid · TokenCard · TokenCardSkeleton · TokenAvatar ·
-│              CreateTokenForm · TokenDetailHeader · TokenStatsRow · RecentTrades
-├── trade/     TradePanel · BuyForm · SellForm · SlippageTolerance · QuotePreview ·
-│              PriceChart (lightweight-charts) · TransactionConfirmationModal
-├── wallet/    WalletConnect (Freighter) · NetworkBadge · NetworkMismatchBanner · WalletErrorBanner
-├── ui/        Button · Input · Modal · Spinner · PageLoader · ErrorView · EmptyState ·
-│              Toast · ThemeToggle
-├── layout/    Header (nav: Feed · Create · network selector)
-└── common/    RiskDisclaimer · EnvValidationBanner
-```
-
-### State (`src/hooks`, zustand)
-
-| Hook | Role |
-|---|---|
-| `useWallet` | Freighter connect/disconnect, address, balance, network + network-mismatch detection |
-| `useToken` | Token feed data (fetch / retry / error) |
-| `useBondingCurve` | Trade state: buy/sell amounts, slippage %, estimated cost/payout, refresh |
-| `useSoroban` | Memoized `ForgeXClient` bound to the active network |
-| `useTxState` / `usePolling` / `useToast` / `useTheme` | Transaction lifecycle, polling, toast UI, theming |
-
-### Wallet & security
-
-- **Freighter** only — no private keys ever touch the app; only the public address is held in state.
-- **Network mismatch detection** — the app compares the wallet's passphrase to the selected network and refuses flows on mismatch.
-- **Sanitized errors** — wallet errors are mapped to user-safe messages before display.
-- **Env validation banner** — warns when contract IDs / RPC are not configured.
-
----
-
-## Scripts
-
-| Script | Purpose |
-|---|---|
-| `./scripts/initialize.sh` | Check Node/Rust, `npm install`, install soroban CLI, scaffold `.env.local` |
-| `./scripts/build-contracts.sh` | Add `wasm32v1-none` target, `cargo build --release --target wasm32v1-none` for all 3 crates |
-| `./scripts/deploy-testnet.sh` | Build → deploy Factory → `initialize` → deploy Bonding Curve → write IDs to `.env.testnet` |
-| `./scripts/fund-testnet.sh` | Fund the deployer account with testnet XLM |
-| `./scripts/deploy-mainnet.sh` | Placeholder for future mainnet deploy (requires audit + governance) |
-
----
-
-## Quick Start
-
+### Build & Test Contracts
 ```bash
-# 1. One-time setup (Node.js 18+, Rust, soroban CLI)
-./scripts/initialize.sh
-
-# 2. Build the Soroban contracts to WASM
 ./scripts/build-contracts.sh
-
-# 3. Fund the deployer (first time) and deploy to Stellar Testnet
-export SOROBAN_ACCOUNT=<deployer-secret-key>
-./scripts/fund-testnet.sh
-./scripts/deploy-testnet.sh
-
-# 4. Point the frontend at the deployed contracts, then run it
-cp .env.testnet .env.local            # add the NEXT_PUBLIC_FACTORY_CONTRACT_ID etc.
-npm run dev:web                       # http://localhost:3000
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
-### Monorepo commands
-
+### Run SDK & Frontend
 ```bash
-npx nx run ...            # not used — plain npm workspaces instead
-npm run build:sdk         # build @forgex/sdk (tsc)
-npm run build -w @forgex/sdk-evm   # build @forgex/sdk-evm (tsc)
-npm run build:web         # build web (auto-builds sdk first via prebuild)
-npm run build             # both
-npm run dev:web           # Next.js dev server
-npm run lint              # next lint (apps/web)
-npm run typecheck         # tsc --noEmit (apps/web)
-npm test                  # vitest (apps/web)
+npm ci
+npm run build -w @forgex/sdk
+npm run test -w @forgex/web
+cd apps/web && npm run build
+npm run dev:web   # http://localhost:3000
 ```
 
 ---
 
-## Configuration / Environment Variables
+## Limits & Trust Boundaries
 
-From `.env.example`. Frontend vars are `NEXT_PUBLIC_*` (inlined at build time by Next.js):
-
-| Variable | Type | Description |
-|---|---|---|
-| `NEXT_PUBLIC_SOROBAN_RPC_URL` | frontend | Soroban RPC endpoint (testnet by default) |
-| `NEXT_PUBLIC_NETWORK_PASSPHRASE` | frontend | Network passphrase ("Test SDF Network ; September 2015") |
-| `NEXT_PUBLIC_FACTORY_CONTRACT_ID` | frontend | Deployed factory contract ID |
-| `NEXT_PUBLIC_BONDING_CURVE_CONTRACT_ID` | frontend | Deployed bonding curve contract ID |
-| `NEXT_PUBLIC_IPFS_GATEWAY` | frontend | IPFS gateway for token image metadata |
-| `SOROBAN_ACCOUNT` | scripts/CI | Deployer secret key (never in frontend) |
-| `SOROBAN_RPC_URL` | scripts/CI | RPC used by deploy scripts |
-| `SOROBAN_NETWORK_PASSPHRASE` | scripts/CI | Passphrase used by deploy scripts |
-
----
-
-## Testing
-
-| Layer | Tooling | Coverage |
-|---|---|---|
-| Contracts | Rust `#[test]` + Soroban test harness | token **48** · factory **29** · bonding-curve **31** unit tests |
-| SDK | `vitest` (via SDK workspace) | ABI, formatting, client behavior |
-| Frontend | `vitest` + Testing Library + jsdom | **35** test files across components, hooks, app pages, and lib |
-
-```bash
-npm run test              # frontend tests
-cargo test --lib -p forgex-token -p forgex-factory -p forgex-bonding-curve   # contract tests
-npm test -w packages/sdk  # SDK tests
-```
-
----
-
-## CI / CD
-
-GitHub Actions workflows in `.github/workflows/`:
-
-| Workflow | Triggers | Checks |
-|---|---|---|
-| `contracts-ci.yml` | push/PR touching `contracts/stellar/**` | `cargo build` · `cargo test` · `clippy -D warnings` · `cargo fmt --check` |
-| `contracts-evm-ci.yml` | push/PR touching `contracts/evm/**` | `forge build --sizes` · `forge test` · EIP-170 size guard |
-| `frontend-ci.yml` | push/PR touching `apps/web/**` or `packages/sdk/**` | `npm ci` · SDK typecheck · `npm run lint` · `npm run build` (SDK built first) |
-| `deploy-testnet.yml` | manual `workflow_dispatch` on `main` | Build WASM → `./scripts/deploy-testnet.sh` with `SOROBAN_ACCOUNT` etc. from secrets |
-
----
-
-## Documentation
-
-See `docs/` for deep dives (all current, expanded beyond this README):
-
-| Doc | Covers |
-|---|---|
-| `ADR_INDEX.md` | 13 architecture decision records (language, math, governance, deployment...) |
-| `SDK_API_REFERENCE.md` | Full SDK classes, methods, and usage examples |
-| `BONDING_CURVE.md` | Curve math, fixed-point, Taylor approximation |
-| `SMART_CONTRACTS.md` | Contract-by-contract behavior |
-| `DEPLOYMENT.md` / `DEPLOYMENT_RUNBOOK.md` | Stellar testnet/mainnet procedures, verification & rollback |
-| `DEPLOYMENT_ARC.md` | Arc deployment: chain ids, USDC gas, forging/trading, frontend env |
-| `contracts/evm/README.md` | EVM suite layout, parity rules, upgrade/storage cautions |
-| `ENVIRONMENT_SETUP.md` | Contributor onboarding, config, troubleshooting |
-| `MONITORING_ALERTING.md` | Metrics, alerts, dashboards |
-| `THEMING_DESIGN_TOKENS.md` | CSS variables, Tailwind config, dark mode |
-| `SECURITY_POLICY.md` / `LICENSE_COMPLIANCE.md` | Audit checklist, SBOM, vulnerability response |
-| `QUICK_REFERENCE.md` | Commands, SDK patterns, env vars, troubleshooting |
-| `Architecture.md` (root) | Full protocol architecture + mainnet requirements |
-
----
-
-## Roadmap
-
-| Phase | Status |
-|---|---|
-| 1. Smart Contract Foundation | ✅ Done |
-| 2. Token Contract (SEP-41) | ✅ Done |
-| 3. Factory Contract | ✅ Done |
-| 4. Bonding Curve AMM | ✅ Done |
-| 5. SDK Package (`@forgex/sdk`) | ✅ Done |
-| 6. Frontend Scaffold | ✅ Done |
-| 7. Token Creation Flow | ✅ Done — wired to `ForgeXClient.createToken` (testnet) |
-| 8. Trading Flow (buy/sell) | 🚧 In progress — UI complete; on-chain wiring for simulated fallback |
-| 9. Token Feed & Polish | 🚧 In progress — live feed from Factory on deploy |
-| 10. Testnet Launch | ✅ Contracts deployed & initialized (factory + curve + `FDEMO` token) · frontend live at **https://forgex.pxxl.click**; full end-to-end on-chain flow next |
-
-### Mainnet gate (Security, per Architecture.md)
-
-1. Formal smart-contract security audit
-2. Community review + launch checklist sign-off
-3. Multi-sig / governance admin setup
-4. Monitoring + alerting live (see `docs/MONITORING_ALERTING.md`)
-
----
+- **Unaudited, testnet only.** Contracts have not undergone an external security audit.
+- **What the factory admin can still do:**
+  1. `set_token_wasm` / `set_curve_wasm` — changes the WASM hashes used for *future* `create_token` deployments only (existing tokens and curves are unaffected).
+  2. `remove_token` — removes a token from the factory's on-chain registry index only (deployed token and curve contracts keep working and holders can always sell).
+  3. `set_admin` — transfers the factory admin role to another existing address.
+- **No DEX graduation:** When `tokens_sold == curve_supply`, further buys stop and holders can still sell back into the reserve. Automatic graduation to an external Stellar DEX is intentionally out of scope.
+- **No historical chart indexer:** The token detail page reads live spot price directly from Soroban RPC and shows an honest empty state when no historical series is indexed.
 
 ## License
 
-**MIT OR Apache-2.0** — dual-licensed, see [`LICENSE`](./LICENSE). Contributions welcome — see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+MIT OR Apache-2.0. See [LICENSE](./LICENSE).
