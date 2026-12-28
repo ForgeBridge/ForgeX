@@ -58,6 +58,7 @@ fn make_params(env: &Env, name: &str, symbol: &str) -> CreateTokenParams {
             virtual_token_reserve: 1_000_000_000 * SCALE,
             curve_supply: 800_000_000 * SCALE,
         },
+        fee_rate: 100, // 1% max fee
     }
 }
 
@@ -363,6 +364,26 @@ fn test_create_token_rejects_invalid_curve_params() {
     assert_eq!(
         client
             .try_create_token(&admin, &supply_ge_virtual)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::InvalidCurveParams
+    );
+
+    let mut fee_above_cap = base();
+    fee_above_cap.fee_rate = 101;
+    assert_eq!(
+        client
+            .try_create_token(&admin, &fee_above_cap)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::InvalidCurveParams
+    );
+
+    let mut negative_fee = base();
+    negative_fee.fee_rate = -1;
+    assert_eq!(
+        client
+            .try_create_token(&admin, &negative_fee)
             .unwrap_err()
             .unwrap(),
         ContractError::InvalidCurveParams
@@ -864,6 +885,53 @@ fn test_defect_token_admin_is_curve_not_creator() {
         meta.admin, curve_id
     );
 
-    // Creator must not be able to pause or seize tokens.
-    let _ = holder;
+    // Confirm with real MockAuth (no mock_all_auths) that creator cannot mint,
+    // seize, pause, or revoke on the factory-deployed token.
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "mint",
+            args: (creator.clone(), 1_000i128).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let mint_res = env.try_invoke_contract::<i128, soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "mint"),
+        soroban_sdk::vec![&env, creator.clone().into_val(&env), 1_000i128.into_val(&env)],
+    );
+    assert!(mint_res.is_err(), "creator must not be able to mint");
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "set_paused",
+            args: (true,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let pause_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "set_paused"),
+        soroban_sdk::vec![&env, true.into_val(&env)],
+    );
+    assert!(pause_res.is_err(), "creator must not be able to pause");
+
+    env.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &token_id,
+            fn_name: "set_authorized",
+            args: (holder.clone(), false).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let freeze_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &token_id,
+        &Symbol::new(&env, "set_authorized"),
+        soroban_sdk::vec![&env, holder.clone().into_val(&env), false.into_val(&env)],
+    );
+    assert!(freeze_res.is_err(), "creator must not be able to freeze");
 }
