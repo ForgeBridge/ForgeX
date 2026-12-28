@@ -45,8 +45,8 @@ function MiniSparkline({ progress = 50 }: { progress?: number }) {
   return (
     <div className="mt-3 p-2 rounded-md bg-muted/40 border border-border/50 relative overflow-hidden">
       <div className="flex items-center justify-between text-[10px] font-mono text-muted-foreground mb-1">
-        <span>Bonding Trajectory</span>
-        <span className="text-primary font-medium">{progress}% to DEX</span>
+        <span>Bonding Curve Progress</span>
+        <span className="text-primary font-medium">{progress.toFixed(1)}% sold</span>
       </div>
       <svg
         className="w-full h-11 overflow-visible"
@@ -101,7 +101,7 @@ export function TokenCard({
   targetXlm,
 }: TokenCardProps) {
   const href = tokenId ? `/token/${tokenId}` : `/token/${symbol.toLowerCase()}`
-  const progress = graduationProgress ?? Math.floor(Math.random() * 80 + 10)
+  const progress = Math.min(100, Math.max(0, graduationProgress ?? 0))
 
   return (
     <Link
@@ -183,7 +183,7 @@ export function TokenCard({
               >
                 <path d="M12 2L15.09 8.26L22 9.27L17 14.14L18.18 21.02L12 17.77L5.82 21.02L7 14.14L2 9.27L8.91 8.26L12 2Z" />
               </svg>
-              Graduated (DEX LP Burned)
+              Curve Cap Reached
             </span>
           ) : (
             <div className="w-full">

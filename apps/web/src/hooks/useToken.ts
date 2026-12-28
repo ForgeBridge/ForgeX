@@ -19,6 +19,10 @@ export interface TokenItem {
   tokenId?: string
   curveId?: string
   description?: string
+  reserveXlm?: string
+  targetXlm?: string
+  graduationProgress?: number
+  isGraduated?: boolean
 }
 
 export interface TokenStoreState {
@@ -56,8 +60,11 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
 
       const tokens: TokenItem[] = await Promise.all(
         records.map(async (record) => {
-          let price = ''
-          let marketCap = ''
+          let price = '0'
+          let marketCap = '0'
+          let reserveXlm = '0 XLM'
+          let graduationProgress = 0
+          let isGraduated = false
           if (record.curve_id) {
             try {
               const curve = await forgex
@@ -65,20 +72,30 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
                 .getCurveInfo()
               price = scaleToXlm(curve.price)
               marketCap = scaleToXlm(curve.market_cap)
+              reserveXlm = `${scaleToXlm(curve.reserve)} XLM`
+              const capNum = Number(curve.cap)
+              const soldNum = Number(curve.tokens_sold)
+              graduationProgress =
+                capNum > 0 ? Math.min(100, (soldNum / capNum) * 100) : 0
+              isGraduated = curve.graduated
             } catch {
-              // Curve state unavailable; feed will render without price
+              // Curve state unavailable; render zeroed values without faking
             }
           }
           return {
             name: record.name,
             symbol: record.symbol,
-            marketCap: Number.parseFloat(marketCap) > 0 ? marketCap : '0',
-            price: Number.parseFloat(price) > 0 ? price : '0',
+            marketCap,
+            price,
             imageUri: record.image_uri || undefined,
             createdAt: record.created_at,
             tokenId: record.token_id || undefined,
             curveId: record.curve_id || undefined,
             description: record.description || undefined,
+            reserveXlm,
+            targetXlm: '8,000 XLM',
+            graduationProgress,
+            isGraduated,
           }
         }),
       )
@@ -95,10 +112,10 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
   },
 }))
 
-/** Converts a contract i128 (scaled by SCALE) into a human-readable XLM string. */
 function scaleToXlm(raw: string): string {
   const n = Number(raw) / SCALE
   if (!Number.isFinite(n)) return '0'
+  if (n === 0) return '0'
   return n < 1
     ? n.toFixed(7)
     : n.toLocaleString('en-US', { maximumFractionDigits: 4 })

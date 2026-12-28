@@ -27,13 +27,13 @@ type TimeRange = '1H' | '24H' | '7D' | '1M' | 'ALL'
 export function PriceChart({
   data,
   symbol = 'TOKEN',
-  currentPrice = '0.0001',
+  currentPrice = '0',
   height = 340,
 }: PriceChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Area'> | null>(null)
-  const [timeRange, setTimeRange] = useState<TimeRange>('24H')
+  const [timeRange, setTimeRange] = useState<TimeRange>('ALL')
   const { theme } = useThemeStore()
   const summaryId = useId()
 
@@ -51,26 +51,9 @@ export function PriceChart({
         }
 
   const chartData = useMemo(() => {
-    if (data && data.length > 0) {
-      return [...data].sort((a, b) => a.time - b.time)
-    }
-    const now = Math.floor(Date.now() / 1000)
-    const basePrice = parseFloat(currentPrice) || 0.0001
-    const points: PricePoint[] = []
-    const count = 30
-    const step = 3600
-    for (let i = count; i >= 0; i--) {
-      const time = (now - i * step) as number
-      const variance =
-        1 + (Math.sin(i / 3) * 0.08 + (Math.random() - 0.5) * 0.04)
-      const progress = 1 + (count - i) * 0.02
-      points.push({
-        time,
-        value: Math.max(0.000001, basePrice * variance * progress),
-      })
-    }
-    return points
-  }, [data, currentPrice])
+    if (!data || data.length === 0) return []
+    return [...data].sort((a, b) => a.time - b.time)
+  }, [data])
 
   const filteredData = useMemo(() => {
     if (chartData.length === 0) return []
@@ -87,9 +70,10 @@ export function PriceChart({
     return filtered.length > 0 ? filtered : chartData
   }, [chartData, timeRange])
 
-  // Create chart + series once per height/theme; data updates flow via setData below.
+  const hasData = filteredData.length > 0
+
   useEffect(() => {
-    if (!containerRef.current) return
+    if (!hasData || !containerRef.current) return
     if (chartRef.current) {
       chartRef.current.remove()
       chartRef.current = null
@@ -150,25 +134,20 @@ export function PriceChart({
         seriesRef.current = null
       }
     }
-    // Theme colors intentionally read once per theme value via primitive deps.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [height, theme])
+  }, [height, theme, hasData])
 
-  // Push data updates without recreating the canvas node.
   useEffect(() => {
-    if (!seriesRef.current || !chartRef.current) return
+    if (!seriesRef.current || !chartRef.current || !hasData) return
     const formattedPoints = filteredData.map((pt) => ({
       time: pt.time as UTCTimestamp,
       value: pt.value,
     }))
-    if (formattedPoints.length > 0) {
-      seriesRef.current.setData(formattedPoints)
-      chartRef.current.timeScale().fitContent()
-    }
-  }, [filteredData])
+    seriesRef.current.setData(formattedPoints)
+    chartRef.current.timeScale().fitContent()
+  }, [filteredData, hasData])
 
-  const priceSummary = `${symbol} current price ${currentPrice} XLM over ${timeRange}. ${filteredData.length} data points.`
-  const isDemoData = !data || data.length === 0
+  const priceSummary = `${symbol} current spot price ${currentPrice} XLM. ${filteredData.length} on-chain data points.`
 
   return (
     <div
@@ -183,24 +162,17 @@ export function PriceChart({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground font-medium">
-            {symbol} Price
-            {isDemoData && (
-              <span className="rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[10px] font-semibold text-warning">
-                Demo data
-              </span>
-            )}
+            {symbol} Live Spot Price (On-Chain)
           </div>
           <div className="text-xl sm:text-2xl font-bold font-mono text-foreground">
             {currentPrice}{' '}
-            <span className="text-xs font-normal text-muted-foreground">
-              XLM
-            </span>
+            <span className="text-xs font-normal text-muted-foreground">XLM</span>
           </div>
         </div>
 
-        <div className="flex items-center gap-0.5 bg-muted p-0.5 rounded-md text-xs">
-          {(['1H', '24H', '7D', '1M', 'ALL'] as TimeRange[]).map(
-            (range) => (
+        {hasData && (
+          <div className="flex items-center gap-0.5 bg-muted p-0.5 rounded-md text-xs">
+            {(['1H', '24H', '7D', '1M', 'ALL'] as TimeRange[]).map((range) => (
               <button
                 key={range}
                 type="button"
@@ -215,17 +187,33 @@ export function PriceChart({
               >
                 {range}
               </button>
-            )
-          )}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
-      <div
-        ref={containerRef}
-        data-testid="price-chart-canvas"
-        className="w-full relative overflow-hidden"
-        style={{ height }}
-      />
+      {hasData ? (
+        <div
+          ref={containerRef}
+          data-testid="price-chart-canvas"
+          className="w-full relative overflow-hidden"
+          style={{ height }}
+        />
+      ) : (
+        <div
+          data-testid="price-chart-empty"
+          className="w-full rounded-md border border-dashed border-border bg-muted/20 flex flex-col items-center justify-center text-center px-4"
+          style={{ height: Math.min(height, 220) }}
+        >
+          <p className="text-sm font-medium text-foreground">
+            No historical trade series indexed yet
+          </p>
+          <p className="text-xs text-muted-foreground mt-1 max-w-md">
+            Spot price above is read directly from the Soroban constant-product bonding
+            curve contract. ForgeX never displays synthetic or demo chart data.
+          </p>
+        </div>
+      )}
     </div>
   )
 }

@@ -2,6 +2,8 @@
 
 import { create } from 'zustand'
 import { useState, useEffect, useCallback } from 'react'
+import { useSoroban } from './useSoroban'
+import { SCALE } from '../lib/constants'
 
 export interface CurveData {
   price: string
@@ -10,12 +12,15 @@ export interface CurveData {
   circulatingSupply: string
   graduationThreshold: string
   isGraduated: boolean
+  feeRateBps: number
+  reserveAsset: string
+  admin: string
 }
 
 export interface TradeState {
   buyAmount: string
   sellAmount: string
-  slippage: number // in percentage e.g. 1 for 1%
+  slippage: number
   estimatedCost: string
   estimatedPayout: string
   refreshCounter: number
@@ -31,7 +36,7 @@ export interface TradeState {
 export const useTradeStore = create<TradeState>((set) => ({
   buyAmount: '',
   sellAmount: '',
-  slippage: 1, // default 1%
+  slippage: 1,
   estimatedCost: '0',
   estimatedPayout: '0',
   refreshCounter: 0,
@@ -41,7 +46,8 @@ export const useTradeStore = create<TradeState>((set) => ({
   setSellAmount: (sellAmount: string) => set({ sellAmount }),
   setEstimatedCost: (estimatedCost: string) => set({ estimatedCost }),
   setEstimatedPayout: (estimatedPayout: string) => set({ estimatedPayout }),
-  triggerRefresh: () => set((state) => ({ refreshCounter: state.refreshCounter + 1 })),
+  triggerRefresh: () =>
+    set((state) => ({ refreshCounter: state.refreshCounter + 1 })),
   resetTradeState: () =>
     set({
       buyAmount: '',
@@ -54,16 +60,20 @@ export const useTradeStore = create<TradeState>((set) => ({
 export function useBondingCurve(curveContractId?: string) {
   const refreshCounter = useTradeStore((state) => state.refreshCounter)
   const triggerRefresh = useTradeStore((state) => state.triggerRefresh)
+  const soroban = useSoroban()
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [data, setData] = useState<CurveData>({
-    price: '0.0001',
-    reserveBalance: '5000',
-    totalSupply: '1000000000',
-    circulatingSupply: '650000000',
-    graduationThreshold: '50000',
+    price: '0',
+    reserveBalance: '0',
+    totalSupply: '0',
+    circulatingSupply: '0',
+    graduationThreshold: '8000',
     isGraduated: false,
+    feeRateBps: 0,
+    reserveAsset: '',
+    admin: '',
   })
 
   const fetchCurveData = useCallback(async () => {
@@ -71,18 +81,26 @@ export function useBondingCurve(curveContractId?: string) {
     setLoading(true)
     setError(null)
     try {
-      // Fetch live bonding curve reserves and price from Soroban contract
-      await new Promise((resolve) => setTimeout(resolve, 50))
-      setData((prev) => ({
-        ...prev,
-        reserveBalance: '5000',
-      }))
+      const info = await soroban.bondingCurve(curveContractId).getCurveInfo()
+      setData({
+        price: (Number(info.price) / SCALE).toFixed(7),
+        reserveBalance: (Number(info.reserve) / SCALE).toFixed(4),
+        totalSupply: (Number(info.cap) / SCALE).toFixed(0),
+        circulatingSupply: (Number(info.tokens_sold) / SCALE).toFixed(2),
+        graduationThreshold: '8000',
+        isGraduated: info.graduated,
+        feeRateBps: Number(info.fee_rate),
+        reserveAsset: info.reserve_asset,
+        admin: info.admin,
+      })
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch bonding curve state')
+      setError(
+        err instanceof Error ? err.message : 'Failed to fetch bonding curve state',
+      )
     } finally {
       setLoading(false)
     }
-  }, [curveContractId])
+  }, [curveContractId, soroban])
 
   useEffect(() => {
     fetchCurveData()
