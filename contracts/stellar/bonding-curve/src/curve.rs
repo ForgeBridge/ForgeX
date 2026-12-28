@@ -1,21 +1,33 @@
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol,
+    contract, contractimpl, contracttype, symbol_short, token, Address, Env, IntoVal, String,
+    Symbol,
 };
 
-use crate::math::{calculate_buy_cost, calculate_price, calculate_sell_payout};
+use crate::math::{
+    calculate_buy_cost, calculate_fee, calculate_price, calculate_sell_payout, validate_params,
+    SCALE,
+};
 
-/// Parameters of an exponential bonding curve: price grows from
-/// `initial_price` with steepness `k` as the number of tokens sold (`S`)
-/// increases, per `P(S) = P0 * e^(k*S)`.
+/// TTL extension constants (~30 days at ~5s per ledger).
+const DAY_IN_LEDGERS: u32 = 17_280;
+const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const INSTANCE_LIFETIME_THRESHOLD: u32 = INSTANCE_BUMP_AMOUNT - DAY_IN_LEDGERS;
+const PERSISTENT_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = PERSISTENT_BUMP_AMOUNT - DAY_IN_LEDGERS;
+
+/// Parameters of a constant-product bonding curve with virtual reserves.
+///
+/// The invariant is `(virtual_xlm_reserve + reserve) * (virtual_token_reserve - tokens_sold) >= k`
+/// where `k = virtual_xlm_reserve * virtual_token_reserve`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveParams {
-    /// Price of the first token unit, in 1/SCALE precision.
-    pub initial_price: i128,
-    /// Exponential growth steepness `k`, in 1/SCALE precision.
-    pub steepness: i128,
-    /// Target reserve the curve is expected to accumulate. Informational.
-    pub reserve_target: i128,
+    /// Virtual reserve of the reserve asset (e.g. XLM in stroops). Must be > 0.
+    pub virtual_xlm_reserve: i128,
+    /// Virtual reserve of the token (in base units). Must be > `curve_supply`.
+    pub virtual_token_reserve: i128,
+    /// Maximum tokens that can be sold on the curve (in base units). Must be > 0.
+    pub curve_supply: i128,
 }
 
 /// Current on-chain state of a deployed bonding curve. Returned by
@@ -25,15 +37,17 @@ pub struct CurveParams {
 pub struct CurveInfo {
     /// Address of the token contract this curve prices.
     pub token_id: Address,
-    /// The curve's configuration parameters.
+    /// Address of the reserve asset (XLM Stellar Asset Contract by default).
+    pub reserve_asset: Address,
+    /// The curve's constant-product virtual-reserve parameters.
     pub params: CurveParams,
-    /// Reserve balance accumulated from buys and depleted by sells.
+    /// Real reserve asset balance accumulated from buys and depleted by sells.
     pub reserve: i128,
-    /// Total number of tokens issued through the curve so far.
+    /// Total number of token base units issued through the curve so far.
     pub tokens_sold: i128,
-    /// Current price per token unit, derived from `tokens_sold`.
+    /// Current spot price per whole token (scaled by `SCALE = 10_000_000`).
     pub price: i128,
-    /// Current market cap (price * tokens sold), in whole token units.
+    /// Current market cap (`price * tokens_sold / SCALE`), in reserve asset base units.
     pub market_cap: i128,
     /// Admin allowed to manage the curve.
     pub admin: Address,
@@ -47,9 +61,8 @@ pub struct CurveInfo {
     pub admin_fees: i128,
 }
 
-/// A constant-product-free exponential bonding curve. Buyers pay into the
-/// reserve to receive newly issued tokens; sellers return tokens and withdraw
-/// from the reserve. The price increases as supply grows.
+/// A constant-product bonding curve with virtual reserves that holds real
+/// reserve-asset funds (XLM SAC by default) and mints/burns real tokens.
 #[contract]
 pub struct BondingCurveContract;
 
@@ -57,10 +70,25 @@ const IN_FLIGHT: Symbol = symbol_short!("in_flight");
 
 #[contractimpl]
 impl BondingCurveContract {
-    /// Configures the curve for a token. Must be called once, by the
-    /// deploying account, before any buys or sells.
-    pub fn initialize(env: Env, token_id: Address, curve_params: CurveParams, admin: Address) {
+    /// Configures the curve for a token and reserve asset. Can only be called
+    /// once; a second call panics so admin, token, reserve asset, and reserve
+    /// state can never be overwritten.
+    pub fn initialize(
+        env: Env,
+        token_id: Address,
+        reserve_asset: Address,
+        curve_params: CurveParams,
+        admin: Address,
+    ) {
+        if env.storage().instance().has(&"token_id") {
+            panic!("bonding curve: already initialized");
+        }
+        validate_params(&curve_params);
+        let cap = curve_params.curve_supply;
         env.storage().instance().set(&"token_id", &token_id);
+        env.storage()
+            .instance()
+            .set(&"reserve_asset", &reserve_asset);
         env.storage().instance().set(&"curve_params", &curve_params);
         env.storage().instance().set(&"admin", &admin);
         env.storage().instance().set(&"fee_rate", &0i128);
@@ -68,26 +96,20 @@ impl BondingCurveContract {
         env.storage().instance().set(&"max_buy", &i128::MAX);
         env.storage().instance().set(&"min_sell", &0i128);
         env.storage().instance().set(&"max_sell", &i128::MAX);
-        env.storage().instance().set(&"cap", &i128::MAX);
+        env.storage().instance().set(&"cap", &cap);
         env.storage().instance().set(&"graduated", &false);
-        env.storage().persistent().set(&"reserve", &0i128);
-        env.storage().persistent().set(&"tokens_sold", &0i128);
-        env.storage().persistent().set(&"admin_fees", &0i128);
+        Self::set_persistent(&env, &"reserve", &0i128);
+        Self::set_persistent(&env, &"tokens_sold", &0i128);
+        Self::set_persistent(&env, &"admin_fees", &0i128);
+        Self::extend_instance_ttl(&env);
     }
 
-    /// Buys `amount_out` tokens for the `buyer`, who must authorize the call.
+    /// Buys `amount_out` token base units for `buyer`, who must authorize the call.
     ///
-    /// Computes the total cost over the price range traversed
-    /// (`S -> S + amount_out`), adds it to the reserve while routing the
-    /// admin fee to `admin_fees`, records the newly issued tokens in
-    /// `tokens_sold`, and returns the full amount owed (`cost + fee`). The
-    /// caller supplies a `max_cost` slippage limit: if the total owed exceeds
-    /// it, the buy is refused and nothing changes. `deadline` is the latest
-    /// ledger timestamp (in seconds) at which the order may execute; after it
-    /// passes the buy is refused. Panics on a non-positive amount, a
-    /// supply/reserve overflow, slippage above `max_cost`, an expired
-    /// deadline, a buy size outside min/max limits, or if the buy would exceed
-    /// the curve cap.
+    /// Transfers `cost + fee` of `reserve_asset` from `buyer` to this curve
+    /// contract, updates reserve/supply/fee accounting, and mints `amount_out`
+    /// tokens from `token_id` to `buyer`. Buy cost and fee round UP; zero-cost
+    /// trades are rejected.
     pub fn buy(env: Env, buyer: Address, amount_out: i128, max_cost: i128, deadline: u64) -> i128 {
         buyer.require_auth();
         if env.ledger().timestamp() > deadline {
@@ -109,52 +131,71 @@ impl BondingCurveContract {
         if amount_out > max_buy {
             panic!("bonding curve: buy amount exceeds maximum");
         }
-        let cap: i128 = env.storage().instance().get(&"cap").unwrap_or(i128::MAX);
+        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        let cap: i128 = env
+            .storage()
+            .instance()
+            .get(&"cap")
+            .unwrap_or(params.curve_supply);
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
         let new_tokens_sold = tokens_sold
             .checked_add(amount_out)
             .unwrap_or_else(|| panic!("bonding curve: buy supply overflow"));
-        if new_tokens_sold > cap {
+        if new_tokens_sold > cap || new_tokens_sold > params.curve_supply {
             panic!("bonding curve: buy would exceed curve cap");
         }
-        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+
         let fee_rate: i128 = env.storage().instance().get(&"fee_rate").unwrap_or(0);
         let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let admin_fees: i128 = env.storage().persistent().get(&"admin_fees").unwrap();
-        let sell_to = tokens_sold
-            .checked_add(amount_out)
-            .unwrap_or_else(|| panic!("bonding curve: buy supply overflow"));
-        let cost = calculate_buy_cost(&params, tokens_sold, sell_to);
-        let fee = cost
-            .checked_mul(fee_rate)
-            .unwrap_or_else(|| panic!("bonding curve: fee overflow"))
-            / 10_000;
+
+        let cost = calculate_buy_cost(&params, reserve, tokens_sold, amount_out);
+        if cost <= 0 {
+            panic!("bonding curve: zero cost trade");
+        }
+        let fee = calculate_fee(cost, fee_rate);
         let owed = cost
             .checked_add(fee)
             .unwrap_or_else(|| panic!("bonding curve: fee overflow"));
-        // Slippage protection: refuse if the total amount owed (cost + fee)
-        // exceeds the limit.
         if owed > max_cost {
             panic!("bonding curve: buy cost exceeds slippage limit");
         }
+
         let new_reserve = reserve
             .checked_add(cost)
             .unwrap_or_else(|| panic!("bonding curve: reserve overflow"));
         let new_admin_fees = admin_fees
             .checked_add(fee)
             .unwrap_or_else(|| panic!("bonding curve: fee overflow"));
-        env.storage().persistent().set(&"reserve", &new_reserve);
-        env.storage()
-            .persistent()
-            .set(&"tokens_sold", &new_tokens_sold);
-        env.storage()
-            .persistent()
-            .set(&"admin_fees", &new_admin_fees);
-        // If we've reached the cap, mark as graduated
+
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
+        let token_id: Address = env.storage().instance().get(&"token_id").unwrap();
+        let curve_addr = env.current_contract_address();
+
+        // 1. Transfer reserve asset (cost + fee) from buyer to curve.
+        token::Client::new(&env, &reserve_asset).transfer(&buyer, &curve_addr, &owed);
+
+        // 2. Update curve state and extend TTLs.
+        Self::set_persistent(&env, &"reserve", &new_reserve);
+        Self::set_persistent(&env, &"tokens_sold", &new_tokens_sold);
+        Self::set_persistent(&env, &"admin_fees", &new_admin_fees);
         if new_tokens_sold >= cap {
             env.storage().instance().set(&"graduated", &true);
         }
-        let new_price = calculate_price(&params, new_tokens_sold);
+        Self::extend_instance_ttl(&env);
+
+        // 3. Mint purchased tokens to buyer.
+        let _: i128 = env.invoke_contract(
+            &token_id,
+            &Symbol::new(&env, "mint"),
+            soroban_sdk::vec![
+                &env,
+                buyer.clone().into_val(&env),
+                amount_out.into_val(&env),
+            ],
+        );
+
+        let new_price = calculate_price(&params, new_reserve, new_tokens_sold);
         env.events().publish(
             (String::from_str(&env, "Buy"), buyer.clone()),
             (
@@ -171,20 +212,12 @@ impl BondingCurveContract {
         owed
     }
 
-    /// Sells `amount_in` tokens on behalf of the `seller`, who must authorize
-    /// the call. Token ownership is expected to be handled by the calling
-    /// token before the curve is invoked.
+    /// Sells `amount_in` token base units from `seller`, who must authorize the call.
     ///
-    /// Computes the payout over the price range traversed
-    /// (`S -> S - amount_in`), deducts it from the reserve while routing the
-    /// admin fee to `admin_fees`, records the returned tokens in
-    /// `tokens_sold`, and returns the net proceeds (`payout - fee`). The
-    /// seller supplies a `min_payout` slippage limit: if the net proceeds fall
-    /// below it, the sell is refused and nothing changes. `deadline` is the
-    /// latest ledger timestamp (in seconds) at which the order may execute;
-    /// after it passes the sell is refused. Panics on a non-positive amount, a
-    /// sell exceeding `tokens_sold`, a reserve underflow, slippage below
-    /// `min_payout`, an expired deadline, or a sell size outside min/max limits.
+    /// Burns `amount_in` tokens from `seller`, updates reserve/supply/fee
+    /// accounting, and transfers `payout - fee` of `reserve_asset` from this
+    /// curve contract to `seller`. Payout rounds DOWN and fee rounds UP;
+    /// zero-payout trades are rejected.
     pub fn sell(
         env: Env,
         seller: Address,
@@ -212,30 +245,31 @@ impl BondingCurveContract {
         if amount_in > max_sell {
             panic!("bonding curve: sell amount exceeds maximum");
         }
+
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
         let fee_rate: i128 = env.storage().instance().get(&"fee_rate").unwrap_or(0);
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
         let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let admin_fees: i128 = env.storage().persistent().get(&"admin_fees").unwrap();
+
         if amount_in > tokens_sold {
             panic!("bonding curve: sell amount exceeds tokens sold");
         }
-        let sold_to = tokens_sold
-            .checked_sub(amount_in)
-            .unwrap_or_else(|| panic!("bonding curve: sell supply underflow"));
-        let payout = calculate_sell_payout(&params, tokens_sold, sold_to);
-        let fee = payout
-            .checked_mul(fee_rate)
-            .unwrap_or_else(|| panic!("bonding curve: fee overflow"))
-            / 10_000;
+        let payout = calculate_sell_payout(&params, reserve, tokens_sold, amount_in);
+        if payout <= 0 {
+            panic!("bonding curve: zero payout trade");
+        }
+        let fee = calculate_fee(payout, fee_rate);
         let net = payout
             .checked_sub(fee)
             .unwrap_or_else(|| panic!("bonding curve: fee underflow"));
-        // Slippage protection: refuse if the net proceeds fall below the
-        // limit.
+        if net <= 0 {
+            panic!("bonding curve: zero payout trade");
+        }
         if net < min_payout {
             panic!("bonding curve: sell payout below slippage limit");
         }
+
         let new_reserve = reserve
             .checked_sub(payout)
             .unwrap_or_else(|| panic!("bonding curve: reserve underflow"));
@@ -245,14 +279,32 @@ impl BondingCurveContract {
         let new_admin_fees = admin_fees
             .checked_add(fee)
             .unwrap_or_else(|| panic!("bonding curve: fee overflow"));
-        env.storage().persistent().set(&"reserve", &new_reserve);
-        env.storage()
-            .persistent()
-            .set(&"tokens_sold", &new_tokens_sold);
-        env.storage()
-            .persistent()
-            .set(&"admin_fees", &new_admin_fees);
-        let new_price = calculate_price(&params, new_tokens_sold);
+
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
+        let token_id: Address = env.storage().instance().get(&"token_id").unwrap();
+        let curve_addr = env.current_contract_address();
+
+        // 1. Update curve state and extend TTLs.
+        Self::set_persistent(&env, &"reserve", &new_reserve);
+        Self::set_persistent(&env, &"tokens_sold", &new_tokens_sold);
+        Self::set_persistent(&env, &"admin_fees", &new_admin_fees);
+        Self::extend_instance_ttl(&env);
+
+        // 2. Burn sold tokens from seller.
+        let _: i128 = env.invoke_contract(
+            &token_id,
+            &Symbol::new(&env, "burn"),
+            soroban_sdk::vec![
+                &env,
+                seller.clone().into_val(&env),
+                amount_in.into_val(&env),
+            ],
+        );
+
+        // 3. Transfer net payout (payout - fee) of reserve asset to seller.
+        token::Client::new(&env, &reserve_asset).transfer(&curve_addr, &seller, &net);
+
+        let new_price = calculate_price(&params, new_reserve, new_tokens_sold);
         env.events().publish(
             (String::from_str(&env, "Sell"), seller.clone()),
             (
@@ -269,101 +321,141 @@ impl BondingCurveContract {
         net
     }
 
-    /// Returns the current price per token unit. Publicly queryable.
+    /// Quotes `(cost, fee)` for buying `amount_out` token base units at the
+    /// current curve state without modifying state.
+    pub fn quote_buy(env: Env, amount_out: i128) -> (i128, i128) {
+        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
+        let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
+        let fee_rate: i128 = env.storage().instance().get(&"fee_rate").unwrap_or(0);
+        let cost = calculate_buy_cost(&params, reserve, tokens_sold, amount_out);
+        let fee = calculate_fee(cost, fee_rate);
+        (cost, fee)
+    }
+
+    /// Quotes `(payout, fee)` for selling `amount_in` token base units at the
+    /// current curve state without modifying state.
+    pub fn quote_sell(env: Env, amount_in: i128) -> (i128, i128) {
+        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
+        let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
+        let fee_rate: i128 = env.storage().instance().get(&"fee_rate").unwrap_or(0);
+        let payout = calculate_sell_payout(&params, reserve, tokens_sold, amount_in);
+        let fee = calculate_fee(payout, fee_rate);
+        (payout, fee)
+    }
+
+    /// Returns the reserve asset address (XLM SAC by default).
+    pub fn get_reserve_asset(env: Env) -> Address {
+        env.storage().instance().get(&"reserve_asset").unwrap()
+    }
+
+    /// Returns the current spot price per whole token (scaled by `SCALE`).
     pub fn get_price(env: Env) -> i128 {
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        calculate_price(&params, tokens_sold)
+        calculate_price(&params, reserve, tokens_sold)
     }
 
-    /// Returns the current buy price per token unit (price at current supply).
-    /// Publicly queryable.
+    /// Returns the current buy spot price per whole token.
     pub fn get_buy_price(env: Env) -> i128 {
-        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
-        let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        calculate_price(&params, tokens_sold)
+        Self::get_price(env)
     }
 
-    /// Returns the current sell price per token unit (price at current supply).
-    /// This is the same as the buy price in the exponential bonding curve.
-    /// Publicly queryable.
+    /// Returns the current sell spot price per whole token.
     pub fn get_sell_price(env: Env) -> i128 {
-        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
-        let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        calculate_price(&params, tokens_sold)
+        Self::get_price(env)
     }
 
-    /// Returns the current reserve balance. Publicly queryable.
+    /// Returns the current real reserve balance (in reserve asset base units).
     pub fn get_reserve(env: Env) -> i128 {
         env.storage().persistent().get(&"reserve").unwrap()
     }
 
-    /// Returns how many tokens have been sold (issued) so far. Publicly
-    /// queryable.
+    /// Returns how many token base units have been sold so far.
     pub fn get_tokens_sold(env: Env) -> i128 {
         env.storage().persistent().get(&"tokens_sold").unwrap()
     }
 
-    /// Returns the current market cap: `price * tokens_sold`, in whole token
-    /// units. Publicly queryable.
+    /// Returns the current market cap: `price * tokens_sold / SCALE`.
     pub fn get_market_cap(env: Env) -> i128 {
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        let price = calculate_price(&params, tokens_sold);
+        let price = calculate_price(&params, reserve, tokens_sold);
         price
             .checked_mul(tokens_sold)
             .unwrap_or_else(|| panic!("bonding curve: market cap overflow"))
-            / 10_000_000
+            / SCALE
     }
 
-    /// Returns the accumulated admin fees not yet withdrawn. Publicly
-    /// queryable.
+    /// Returns the accumulated admin fees not yet withdrawn.
     pub fn get_admin_fees(env: Env) -> i128 {
         env.storage().persistent().get(&"admin_fees").unwrap_or(0)
     }
 
-    /// Claims the accumulated admin fees on behalf of `recipient`. Admin only.
-    ///
-    /// This contract is an accounting layer; the actual payment is expected to
-    /// be settled by the calling token. Withdrawing clears the tally, returns
-    /// the claimed amount, and emits an event so the token can make the
-    /// payout. Panics if the caller is not the admin or there are no fees to
-    /// withdraw.
+    /// Claims the accumulated admin fees and transfers real reserve-asset funds
+    /// to `recipient`. Admin only. Guaranteed never to touch the curve reserve.
     pub fn withdraw_fees(env: Env, recipient: Address) -> i128 {
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         admin.require_auth();
+        Self::enter(&env);
+
         let amount: i128 = env.storage().persistent().get(&"admin_fees").unwrap_or(0);
         if amount <= 0 {
             panic!("bonding curve: no fees to withdraw");
         }
-        env.storage().persistent().set(&"admin_fees", &0i128);
+        let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
+        let curve_addr = env.current_contract_address();
+        let asset_client = token::Client::new(&env, &reserve_asset);
+
+        let contract_balance = asset_client.balance(&curve_addr);
+        let remaining = contract_balance
+            .checked_sub(amount)
+            .unwrap_or_else(|| panic!("bonding curve: insufficient balance for fee withdrawal"));
+        if remaining < reserve {
+            panic!("bonding curve: fee withdrawal cannot touch reserve");
+        }
+
+        Self::set_persistent(&env, &"admin_fees", &0i128);
+        Self::extend_instance_ttl(&env);
+
+        asset_client.transfer(&curve_addr, &recipient, &amount);
+
         env.events().publish(
             (String::from_str(&env, "WithdrawFees"), admin),
             (recipient, amount),
         );
+        Self::exit(&env);
         amount
     }
 
-    /// Returns a snapshot of the curve's full state: token, params, reserve,
-    /// tokens sold, price, market cap, admin, fee rate, cap, graduation status,
-    /// and admin fees. Publicly queryable.
+    /// Returns a snapshot of the curve's full state.
     pub fn get_curve_info(env: Env) -> CurveInfo {
         let token_id: Address = env.storage().instance().get(&"token_id").unwrap();
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
         let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         let fee_rate: i128 = env.storage().instance().get(&"fee_rate").unwrap_or(0);
-        let cap: i128 = env.storage().instance().get(&"cap").unwrap_or(i128::MAX);
+        let cap: i128 = env
+            .storage()
+            .instance()
+            .get(&"cap")
+            .unwrap_or(params.curve_supply);
         let graduated: bool = env.storage().instance().get(&"graduated").unwrap_or(false);
         let admin_fees: i128 = env.storage().persistent().get(&"admin_fees").unwrap_or(0);
-        let price = calculate_price(&params, tokens_sold);
+        let price = calculate_price(&params, reserve, tokens_sold);
         let market_cap = price
             .checked_mul(tokens_sold)
             .unwrap_or_else(|| panic!("bonding curve: market cap overflow"))
-            / 10_000_000;
+            / SCALE;
         CurveInfo {
             token_id,
+            reserve_asset,
             params,
             reserve,
             tokens_sold,
@@ -377,14 +469,12 @@ impl BondingCurveContract {
         }
     }
 
-    /// Returns the current fee rate in basis points (0-10000). Publicly
-    /// queryable.
+    /// Returns the current fee rate in basis points (0-10000).
     pub fn get_fee_rate(env: Env) -> i128 {
         env.storage().instance().get(&"fee_rate").unwrap_or(0)
     }
 
-    /// Sets the fee rate in basis points. Admin only. Must be 0-10000. Panics
-    /// if the caller is not the admin or the rate is out of bounds.
+    /// Sets the fee rate in basis points. Admin only. Must be 0-10000.
     pub fn set_fee_rate(env: Env, rate: i128) {
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         admin.require_auth();
@@ -392,12 +482,12 @@ impl BondingCurveContract {
             panic!("bonding curve: fee rate out of bounds");
         }
         env.storage().instance().set(&"fee_rate", &rate);
+        Self::extend_instance_ttl(&env);
         env.events()
             .publish((String::from_str(&env, "SetFeeRate"), admin), (rate,));
     }
 
-    /// Sets the minimum and maximum buy amounts. Admin only. Panics if the
-    /// caller is not the admin or min > max.
+    /// Sets the minimum and maximum buy amounts. Admin only.
     pub fn set_buy_limits(env: Env, min_buy: i128, max_buy: i128) {
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         admin.require_auth();
@@ -406,14 +496,14 @@ impl BondingCurveContract {
         }
         env.storage().instance().set(&"min_buy", &min_buy);
         env.storage().instance().set(&"max_buy", &max_buy);
+        Self::extend_instance_ttl(&env);
         env.events().publish(
             (String::from_str(&env, "SetBuyLimits"), admin),
             (min_buy, max_buy),
         );
     }
 
-    /// Sets the minimum and maximum sell amounts. Admin only. Panics if the
-    /// caller is not the admin or min > max.
+    /// Sets the minimum and maximum sell amounts. Admin only.
     pub fn set_sell_limits(env: Env, min_sell: i128, max_sell: i128) {
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         admin.require_auth();
@@ -422,40 +512,43 @@ impl BondingCurveContract {
         }
         env.storage().instance().set(&"min_sell", &min_sell);
         env.storage().instance().set(&"max_sell", &max_sell);
+        Self::extend_instance_ttl(&env);
         env.events().publish(
             (String::from_str(&env, "SetSellLimits"), admin),
             (min_sell, max_sell),
         );
     }
 
-    /// Returns the current curve cap (maximum tokens that can be sold). Publicly
-    /// queryable.
+    /// Returns the current curve cap (maximum tokens that can be sold).
     pub fn get_cap(env: Env) -> i128 {
-        env.storage().instance().get(&"cap").unwrap_or(i128::MAX)
+        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
+        env.storage()
+            .instance()
+            .get(&"cap")
+            .unwrap_or(params.curve_supply)
     }
 
-    /// Sets the curve cap. Admin only. Panics if the caller is not the admin or
-    /// if the cap is less than tokens already sold.
+    /// Sets the curve cap. Admin only.
     pub fn set_cap(env: Env, cap: i128) {
         let admin: Address = env.storage().instance().get(&"admin").unwrap();
         admin.require_auth();
+        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
         let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        if cap < tokens_sold {
-            panic!("bonding curve: cap cannot be below tokens sold");
+        if cap < tokens_sold || cap > params.curve_supply {
+            panic!("bonding curve: invalid cap");
         }
         env.storage().instance().set(&"cap", &cap);
+        Self::extend_instance_ttl(&env);
         env.events()
             .publish((String::from_str(&env, "SetCap"), admin), (cap,));
     }
 
-    /// Returns whether the curve has graduated (reached its cap). Publicly
-    /// queryable.
+    /// Returns whether the curve has graduated (reached its cap).
     pub fn is_graduated(env: Env) -> bool {
         env.storage().instance().get(&"graduated").unwrap_or(false)
     }
 
-    /// Returns the current reserve ratio: (reserve / market_cap). A ratio of 0
-    /// means no reserve, 1 means reserve equals market cap. Publicly queryable.
+    /// Returns the current reserve ratio: `(reserve * SCALE) / market_cap`.
     pub fn get_reserve_ratio(env: Env) -> i128 {
         let reserve: i128 = env.storage().persistent().get(&"reserve").unwrap();
         let market_cap = Self::get_market_cap(env.clone());
@@ -463,24 +556,43 @@ impl BondingCurveContract {
             return 0;
         }
         reserve
-            .checked_mul(10_000_000)
+            .checked_mul(SCALE)
             .unwrap_or_else(|| panic!("bonding curve: reserve ratio overflow"))
             / market_cap
     }
 }
 
 impl BondingCurveContract {
+    fn extend_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    fn set_persistent<K, V>(env: &Env, key: &K, value: &V)
+    where
+        K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+        V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    {
+        env.storage().persistent().set(key, value);
+        env.storage().persistent().extend_ttl(
+            key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
     /// Raises the reentrancy flag, refusing entry if the guard is already up.
     fn enter(env: &Env) {
         let in_flight: bool = env.storage().persistent().get(&IN_FLIGHT).unwrap_or(false);
         if in_flight {
             panic!("bonding curve: reentrancy guard triggered");
         }
-        env.storage().persistent().set(&IN_FLIGHT, &true);
+        Self::set_persistent(env, &IN_FLIGHT, &true);
     }
 
     /// Clears the reentrancy flag once a liquidity operation completes.
     fn exit(env: &Env) {
-        env.storage().persistent().set(&IN_FLIGHT, &false);
+        Self::set_persistent(env, &IN_FLIGHT, &false);
     }
 }
