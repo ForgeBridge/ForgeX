@@ -22,10 +22,10 @@ describe('useBondingCurve & Trade Store Reactive Refresh', () => {
     expect(useTradeStore.getState().refreshCounter).toBe(1)
   })
 
-  it('initializes useBondingCurve with default curve stats', () => {
-    const { result } = renderHook(() => useBondingCurve('CCURVE_123'))
-    expect(result.current.data.price).toBe('0.0001')
-    expect(result.current.data.reserveBalance).toBe('5000')
+  it('initializes useBondingCurve with zeroed defaults until chain read resolves', () => {
+    const { result } = renderHook(() => useBondingCurve())
+    expect(result.current.data.price).toBe('0')
+    expect(result.current.data.reserveBalance).toBe('0')
     expect(result.current.refreshCounter).toBe(0)
   })
 

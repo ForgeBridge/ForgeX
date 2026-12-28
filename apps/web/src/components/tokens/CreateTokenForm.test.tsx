@@ -37,7 +37,7 @@ describe('CreateTokenForm Validation', () => {
     useWalletStore.setState({ isConnected: false, address: null, connect: connectMock })
 
     render(<CreateTokenForm />)
-    const connectBtn = screen.getByRole('button', { name: /Connect Wallet/i })
+    const connectBtn = screen.getByRole('button', { name: /Connect Freighter/i })
     expect(connectBtn).toBeInTheDocument()
 
     fireEvent.click(connectBtn)
@@ -68,7 +68,7 @@ describe('CreateTokenForm Validation', () => {
     fireEvent.change(supplyInput, { target: { value: '0' } })
     fireEvent.blur(supplyInput)
 
-    expect(screen.getByText(/Must be > 0/i)).toBeInTheDocument()
+    expect(screen.getByText(/800,000,000/i)).toBeInTheDocument()
   })
 
   it('validates decimals on step 2', () => {
@@ -82,6 +82,6 @@ describe('CreateTokenForm Validation', () => {
     fireEvent.change(decimalsInput, { target: { value: '25' } })
     fireEvent.blur(decimalsInput)
 
-    expect(screen.getByText(/0-18/i)).toBeInTheDocument()
+    expect(screen.getByText(/Must be 7/i)).toBeInTheDocument()
   })
 })
