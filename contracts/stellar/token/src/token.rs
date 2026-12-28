@@ -61,6 +61,12 @@ impl TokenContract {
 
     /// Mints `amount` tokens to `to`. Admin only.
     ///
+    /// Only `admin.require_auth()` is required (matching SEP-41). When the
+    /// bonding curve contract is the token admin, `curve.buy(buyer, ...)`
+    /// already enforces `buyer.require_auth()` and collects payment before
+    /// invoking `mint`, so callers cannot mint unsolicited tokens to others
+    /// and buyers do not need a redundant nested mint authorization.
+    ///
     /// Returns `Err` instead of panicking on invalid input: minting while
     /// paused, a non-positive `amount`, an amount that would overflow the
     /// total supply, or an amount that would push the total supply above the
@@ -69,7 +75,6 @@ impl TokenContract {
         Self::ensure_not_paused(&env)?;
         let admin = TokenMetadata::admin(&env);
         admin.require_auth();
-        to.require_auth();
         TokenContract::mint_unchecked(&env, to, amount)
     }
 
