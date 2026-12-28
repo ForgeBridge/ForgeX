@@ -4,15 +4,22 @@ use soroban_sdk::{
 
 use crate::error::ContractError;
 
+/// TTL extension constants (~30 days at ~5s per ledger).
+const DAY_IN_LEDGERS: u32 = 17_280;
+const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const INSTANCE_LIFETIME_THRESHOLD: u32 = INSTANCE_BUMP_AMOUNT - DAY_IN_LEDGERS;
+const PERSISTENT_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = PERSISTENT_BUMP_AMOUNT - DAY_IN_LEDGERS;
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveParams {
-    /// Current price of the first token unit, in 1/SCALE precision.
-    pub initial_price: i128,
-    /// Growth steepness of the exponential curve, scaled by the same factor.
-    pub steepness: i128,
-    /// Target reserve the launcher intends the curve to eventually hold.
-    pub reserve_target: i128,
+    /// Virtual reserve of the reserve asset (e.g. XLM in stroops). Must be > 0.
+    pub virtual_xlm_reserve: i128,
+    /// Virtual reserve of the token (in base units). Must be > `curve_supply`.
+    pub virtual_token_reserve: i128,
+    /// Maximum tokens that can be sold on the curve (in base units). Must be > 0.
+    pub curve_supply: i128,
 }
 
 /// Everything needed to forge a new token through
@@ -96,6 +103,7 @@ impl FactoryContract {
         admin: Address,
         token_wasm_hash: BytesN<32>,
         curve_wasm_hash: BytesN<32>,
+        reserve_asset: Address,
     ) -> Result<(), ContractError> {
         if env.storage().instance().has(&"admin") {
             return Err(ContractError::AlreadyInitialized);
@@ -107,7 +115,16 @@ impl FactoryContract {
         env.storage()
             .instance()
             .set(&"curve_wasm", &curve_wasm_hash);
+        env.storage()
+            .instance()
+            .set(&"reserve_asset", &reserve_asset);
+        Self::extend_instance_ttl(&env);
         Ok(())
+    }
+
+    /// Returns the default reserve asset address (XLM SAC) configured on the factory.
+    pub fn get_reserve_asset(env: Env) -> Address {
+        env.storage().instance().get(&"reserve_asset").unwrap()
     }
 
     /// Returns the current factory admin. Publicly queryable.
@@ -133,6 +150,7 @@ impl FactoryContract {
         let admin = Self::read_admin(&env);
         admin.require_auth();
         env.storage().instance().set(&"token_wasm", &wasm_hash);
+        Self::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -142,6 +160,7 @@ impl FactoryContract {
         let admin = Self::read_admin(&env);
         admin.require_auth();
         env.storage().instance().set(&"curve_wasm", &wasm_hash);
+        Self::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -161,6 +180,7 @@ impl FactoryContract {
             return Err(ContractError::InvalidAdminAddress);
         }
         env.storage().instance().set(&"admin", &new_admin.clone());
+        Self::extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "AdminChanged"), admin, new_admin.clone()),
             (),
@@ -223,7 +243,8 @@ impl FactoryContract {
         );
 
         // Deploy the curve (no constructor) and initialize it for the new
-        // token with the creator as curve admin (fee/limit authority).
+        // token with the configured reserve asset and curve parameters.
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
         let curve_id: Address = env
             .deployer()
             .with_current_contract(Self::salt(&env, nonce, 0x02))
@@ -234,10 +255,12 @@ impl FactoryContract {
             soroban_sdk::vec![
                 &env,
                 token_id.clone().into_val(&env),
+                reserve_asset.into_val(&env),
                 params.curve_params.clone().into_val(&env),
                 creator.clone().into_val(&env),
             ],
         );
+        Self::extend_instance_ttl(&env);
 
         let creator = creator.clone();
         let timestamp = env.ledger().timestamp();
@@ -281,6 +304,7 @@ impl FactoryContract {
     pub fn remove_token(env: Env, token_id: Address) -> Result<(), ContractError> {
         let admin = Self::read_admin(&env);
         admin.require_auth();
+        Self::extend_instance_ttl(&env);
         Registry::remove(&env, &token_id)
     }
 
@@ -391,13 +415,21 @@ impl FactoryContract {
         if params.description.len() > MAX_DESCRIPTION_LEN {
             return Err(ContractError::InvalidMetadata);
         }
-        if params.curve_params.initial_price <= 0
-            || params.curve_params.steepness <= 0
-            || params.curve_params.reserve_target < 0
+        if params.curve_params.virtual_xlm_reserve <= 0
+            || params.curve_params.virtual_token_reserve <= 0
+            || params.curve_params.curve_supply <= 0
+            || params.curve_params.curve_supply >= params.curve_params.virtual_token_reserve
+            || params.curve_params.curve_supply > params.max_supply
         {
             return Err(ContractError::InvalidCurveParams);
         }
         Ok(())
+    }
+
+    fn extend_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 }
 
@@ -415,9 +447,19 @@ impl Registry {
             .unwrap_or(Vec::new(env));
         tokens.push_back(info);
         env.storage().persistent().set(&"tokens", &tokens);
+        env.storage().persistent().extend_ttl(
+            &"tokens",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         let count: u64 = env.storage().persistent().get(&"count").unwrap_or(0);
         let new_count = count.checked_add(1).expect("factory: token count overflow");
         env.storage().persistent().set(&"count", &new_count);
+        env.storage().persistent().extend_ttl(
+            &"count",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
     }
 
     /// Returns every registered token, in creation order.
@@ -482,10 +524,20 @@ impl Registry {
         let index = index.ok_or(ContractError::TokenNotFound)?;
         tokens.remove(index);
         env.storage().persistent().set(&"tokens", &tokens);
+        env.storage().persistent().extend_ttl(
+            &"tokens",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         let count: u64 = env.storage().persistent().get(&"count").unwrap_or(0);
         env.storage()
             .persistent()
             .set(&"count", &count.saturating_sub(1));
+        env.storage().persistent().extend_ttl(
+            &"count",
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         Ok(())
     }
 
