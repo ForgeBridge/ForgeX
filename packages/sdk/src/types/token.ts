@@ -36,4 +36,6 @@ export interface CreateTokenParams {
   image_uri: string
   description: string
   curve_params: CurveParams
+  /** Immutable curve trading fee in basis points (0-100, i.e. 0%-1%). */
+  fee_rate: string
 }

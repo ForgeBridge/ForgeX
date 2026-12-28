@@ -1,6 +1,6 @@
-import { scValToNative, xdr } from '@stellar/stellar-sdk'
+import { SorobanRpc, scValToNative, xdr } from '@stellar/stellar-sdk'
 
-import type { InvokeOptions, ReadOptions, SorobanClient } from '../client'
+import type { InvokeOptions, InvokeResult, ReadOptions, SorobanClient } from '../client'
 import { address, bytesN32, i128, structVal, u32, u64 } from '../abi'
 import type { CreateTokenParams, TokenInfo } from '../types/token'
 import type { CurveParams } from '../types/curve'
@@ -15,37 +15,52 @@ export class FactoryClient {
     admin: string,
     tokenWasmHash: string,
     curveWasmHash: string,
+    reserveAsset: string,
     options: InvokeOptions,
-  ): Promise<void> {
-    await this.invoke(
+  ): Promise<InvokeResult> {
+    const result = await this.invoke(
       'initialize',
-      [address(admin), bytesN32(tokenWasmHash), bytesN32(curveWasmHash)],
+      [
+        address(admin),
+        bytesN32(tokenWasmHash),
+        bytesN32(curveWasmHash),
+        address(reserveAsset),
+      ],
       options,
     )
+    this.assertSuccess(result, 'initialize')
+    return result
   }
 
   /**
    * Forges a token in one call: the factory deploys the token + bonding
-   * curve contracts, initializes the curve, and registers the pair.
-   * `creator` must authorize (it becomes admin of both deployed contracts).
+   * curve contracts, makes the curve the permanent token admin, initializes
+   * the curve with an immutable fee (0-100 bps), and registers the pair.
    */
   async createToken(
     creator: string,
     params: CreateTokenParams,
     options: InvokeOptions,
-  ): Promise<{ tokenId: string; curveId: string }> {
+  ): Promise<{ tokenId: string; curveId: string; hash: string }> {
     const result = await this.invoke(
       'create_token',
       [address(creator), this.encodeCreateTokenParams(params)],
       options,
     )
+    this.assertSuccess(result, 'create_token')
     const native = result.retval
       ? (scValToNative(result.retval) as unknown[])
       : []
     return {
       tokenId: String(native[0]),
       curveId: String(native[1]),
+      hash: result.hash,
     }
+  }
+
+  async getReserveAsset(options: ReadOptions = {}): Promise<string> {
+    const retval = await this.read('get_reserve_asset', [], options)
+    return retval ? String(scValToNative(retval)) : ''
   }
 
   async getAllTokens(options: ReadOptions = {}): Promise<TokenInfo[]> {
@@ -102,20 +117,19 @@ export class FactoryClient {
       image_uri: xdr.ScVal.scvString(params.image_uri),
       description: xdr.ScVal.scvString(params.description),
       curve_params: this.encodeCurveParams(params.curve_params),
+      fee_rate: i128(params.fee_rate),
     })
   }
 
   private encodeCurveParams(params: CurveParams): xdr.ScVal {
     return structVal({
-      initial_price: i128(params.initial_price),
-      steepness: i128(params.steepness),
-      reserve_target: i128(params.reserve_target),
+      virtual_xlm_reserve: i128(params.virtual_xlm_reserve),
+      virtual_token_reserve: i128(params.virtual_token_reserve),
+      curve_supply: i128(params.curve_supply),
     })
   }
 
   private decodeTokenInfo(native: unknown): TokenInfo {
-    // Newer factory contracts return each token as a ScVal map keyed by field
-    // name. Fall back to the older positional-array layout for compatibility.
     if (native && typeof native === 'object' && !Array.isArray(native)) {
       const rec = native as Record<string, unknown>
       return {
@@ -162,6 +176,14 @@ export class FactoryClient {
     }
   }
 
+  private assertSuccess(result: InvokeResult, method: string): void {
+    if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(
+        `Transaction failed (${method}): ${result.error || 'unknown error'} (tx: ${result.hash})`,
+      )
+    }
+  }
+
   private read(
     method: string,
     args: xdr.ScVal[],
@@ -174,7 +196,7 @@ export class FactoryClient {
     method: string,
     args: xdr.ScVal[],
     options: InvokeOptions,
-  ): Promise<{ retval?: xdr.ScVal }> {
+  ): Promise<InvokeResult> {
     return this.client.invoke(this.contractId, method, args, options)
   }
 }
