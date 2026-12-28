@@ -8,6 +8,9 @@ use crate::math::{
     SCALE,
 };
 
+/// Hard cap on immutable curve fee rate: 100 bps = 1.00%.
+pub const MAX_FEE_RATE_BPS: i128 = 100;
+
 /// TTL extension constants (~30 days at ~5s per ledger).
 const DAY_IN_LEDGERS: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
@@ -71,19 +74,29 @@ const IN_FLIGHT: Symbol = symbol_short!("in_flight");
 #[contractimpl]
 impl BondingCurveContract {
     /// Configures the curve for a token and reserve asset. Can only be called
-    /// once; a second call panics so admin, token, reserve asset, and reserve
-    /// state can never be overwritten.
+    /// once; a second call panics so admin, token, reserve asset, fee rate, and
+    /// reserve state can never be overwritten.
+    ///
+    /// `fee_rate` is set once at creation in basis points and hard-capped at
+    /// `MAX_FEE_RATE_BPS` (100 bps = 1%). There are no post-creation setters
+    /// for fees, buy/sell limits, or supply cap, and the curve exposes no path
+    /// to token `admin_transfer`, `set_authorized`, `set_paused`,
+    /// `set_transfer_hook`, `set_admin`, or `upgrade`.
     pub fn initialize(
         env: Env,
         token_id: Address,
         reserve_asset: Address,
         curve_params: CurveParams,
         admin: Address,
+        fee_rate: i128,
     ) {
         if env.storage().instance().has(&"token_id") {
             panic!("bonding curve: already initialized");
         }
         validate_params(&curve_params);
+        if !(0..=MAX_FEE_RATE_BPS).contains(&fee_rate) {
+            panic!("bonding curve: fee rate exceeds 1% cap");
+        }
         let cap = curve_params.curve_supply;
         env.storage().instance().set(&"token_id", &token_id);
         env.storage()
@@ -91,11 +104,7 @@ impl BondingCurveContract {
             .set(&"reserve_asset", &reserve_asset);
         env.storage().instance().set(&"curve_params", &curve_params);
         env.storage().instance().set(&"admin", &admin);
-        env.storage().instance().set(&"fee_rate", &0i128);
-        env.storage().instance().set(&"min_buy", &0i128);
-        env.storage().instance().set(&"max_buy", &i128::MAX);
-        env.storage().instance().set(&"min_sell", &0i128);
-        env.storage().instance().set(&"max_sell", &i128::MAX);
+        env.storage().instance().set(&"fee_rate", &fee_rate);
         env.storage().instance().set(&"cap", &cap);
         env.storage().instance().set(&"graduated", &false);
         Self::set_persistent(&env, &"reserve", &0i128);
@@ -118,18 +127,6 @@ impl BondingCurveContract {
         Self::enter(&env);
         if amount_out <= 0 {
             panic!("bonding curve: buy amount must be positive");
-        }
-        let min_buy: i128 = env.storage().instance().get(&"min_buy").unwrap_or(0);
-        let max_buy: i128 = env
-            .storage()
-            .instance()
-            .get(&"max_buy")
-            .unwrap_or(i128::MAX);
-        if amount_out < min_buy {
-            panic!("bonding curve: buy amount below minimum");
-        }
-        if amount_out > max_buy {
-            panic!("bonding curve: buy amount exceeds maximum");
         }
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
         let cap: i128 = env
@@ -232,18 +229,6 @@ impl BondingCurveContract {
         Self::enter(&env);
         if amount_in <= 0 {
             panic!("bonding curve: sell amount must be positive");
-        }
-        let min_sell: i128 = env.storage().instance().get(&"min_sell").unwrap_or(0);
-        let max_sell: i128 = env
-            .storage()
-            .instance()
-            .get(&"max_sell")
-            .unwrap_or(i128::MAX);
-        if amount_in < min_sell {
-            panic!("bonding curve: sell amount below minimum");
-        }
-        if amount_in > max_sell {
-            panic!("bonding curve: sell amount exceeds maximum");
         }
 
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
@@ -469,78 +454,18 @@ impl BondingCurveContract {
         }
     }
 
-    /// Returns the current fee rate in basis points (0-10000).
+    /// Returns the immutable fee rate in basis points (0-100, i.e. 0%-1%).
     pub fn get_fee_rate(env: Env) -> i128 {
         env.storage().instance().get(&"fee_rate").unwrap_or(0)
     }
 
-    /// Sets the fee rate in basis points. Admin only. Must be 0-10000.
-    pub fn set_fee_rate(env: Env, rate: i128) {
-        let admin: Address = env.storage().instance().get(&"admin").unwrap();
-        admin.require_auth();
-        if !(0..=10000).contains(&rate) {
-            panic!("bonding curve: fee rate out of bounds");
-        }
-        env.storage().instance().set(&"fee_rate", &rate);
-        Self::extend_instance_ttl(&env);
-        env.events()
-            .publish((String::from_str(&env, "SetFeeRate"), admin), (rate,));
-    }
-
-    /// Sets the minimum and maximum buy amounts. Admin only.
-    pub fn set_buy_limits(env: Env, min_buy: i128, max_buy: i128) {
-        let admin: Address = env.storage().instance().get(&"admin").unwrap();
-        admin.require_auth();
-        if min_buy > max_buy {
-            panic!("bonding curve: invalid buy limits");
-        }
-        env.storage().instance().set(&"min_buy", &min_buy);
-        env.storage().instance().set(&"max_buy", &max_buy);
-        Self::extend_instance_ttl(&env);
-        env.events().publish(
-            (String::from_str(&env, "SetBuyLimits"), admin),
-            (min_buy, max_buy),
-        );
-    }
-
-    /// Sets the minimum and maximum sell amounts. Admin only.
-    pub fn set_sell_limits(env: Env, min_sell: i128, max_sell: i128) {
-        let admin: Address = env.storage().instance().get(&"admin").unwrap();
-        admin.require_auth();
-        if min_sell > max_sell {
-            panic!("bonding curve: invalid sell limits");
-        }
-        env.storage().instance().set(&"min_sell", &min_sell);
-        env.storage().instance().set(&"max_sell", &max_sell);
-        Self::extend_instance_ttl(&env);
-        env.events().publish(
-            (String::from_str(&env, "SetSellLimits"), admin),
-            (min_sell, max_sell),
-        );
-    }
-
-    /// Returns the current curve cap (maximum tokens that can be sold).
+    /// Returns the immutable curve cap (maximum tokens that can be sold).
     pub fn get_cap(env: Env) -> i128 {
         let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
         env.storage()
             .instance()
             .get(&"cap")
             .unwrap_or(params.curve_supply)
-    }
-
-    /// Sets the curve cap. Admin only.
-    pub fn set_cap(env: Env, cap: i128) {
-        let admin: Address = env.storage().instance().get(&"admin").unwrap();
-        admin.require_auth();
-        let params: CurveParams = env.storage().instance().get(&"curve_params").unwrap();
-        let tokens_sold: i128 = env.storage().persistent().get(&"tokens_sold").unwrap();
-        if cap < tokens_sold || cap > params.curve_supply {
-            panic!("bonding curve: invalid cap");
-        }
-        env.storage().instance().set(&"cap", &cap);
-        Self::extend_instance_ttl(&env);
-        env.events()
-            .publish((String::from_str(&env, "SetCap"), admin), (cap,));
     }
 
     /// Returns whether the curve has graduated (reached its cap).
