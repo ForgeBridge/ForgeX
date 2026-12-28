@@ -633,3 +633,99 @@ fn test_reserve_equals_sum_of_costs_minus_fees() {
     // Same invariant should hold
     assert_eq!(reserve2 + fees2, cost1 + cost2);
 }
+
+// ---------------------------------------------------------------------------
+// Gate 0: Failing tests confirming existing contract defects before fixing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_defect_initialize_cannot_be_reinitialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_id, client) = deploy_curve(&env);
+    let buyer = generate_address(&env);
+
+    // Populate state so a re-init would wipe reserve and tokens_sold.
+    let cost = client.buy(&buyer, &1000i128, &i128::MAX, &u64::MAX);
+    assert!(cost > 0);
+    let before = client.get_curve_info();
+
+    // An attacker calls initialize a second time to hijack admin/token and wipe reserve.
+    let attacker = generate_address(&env);
+    let fake_token = generate_address(&env);
+    let fake_params = CurveParams {
+        initial_price: 1,
+        steepness: 1,
+        reserve_target: 1,
+    };
+    let result = client.try_initialize(&fake_token, &fake_params, &attacker);
+    assert!(
+        result.is_err(),
+        "DEFECT: initialize succeeded a second time without auth or re-init guard"
+    );
+
+    let after = client.get_curve_info();
+    assert_eq!(after.admin, before.admin);
+    assert_eq!(after.token_id, before.token_id);
+    assert_eq!(after.reserve, before.reserve);
+    assert_eq!(after.tokens_sold, before.tokens_sold);
+}
+
+#[test]
+fn test_defect_curve_admin_cannot_set_100_percent_fee_or_block_sells() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_id, client) = deploy_curve(&env);
+    let trader = generate_address(&env);
+
+    client.buy(&trader, &1000i128, &i128::MAX, &u64::MAX);
+
+    // Admin must NOT be able to set a 100% fee (10_000 bps).
+    let fee_result = client.try_set_fee_rate(&10_000i128);
+    assert!(
+        fee_result.is_err(),
+        "DEFECT: curve admin was allowed to set fee_rate to 100% (10000 bps)"
+    );
+
+    // Admin must NOT be able to set sell limits that block a holder from exiting.
+    let limit_result = client.try_set_sell_limits(&1_000_000i128, &1_000_000i128);
+    assert!(
+        limit_result.is_err(),
+        "DEFECT: curve admin was allowed to set sell limits blocking exits"
+    );
+
+    // Holder must still be able to sell their tokens.
+    let payout = client.try_sell(&trader, &1000i128, &0i128, &u64::MAX);
+    assert!(
+        payout.is_ok(),
+        "DEFECT: holder was blocked from selling after admin changed sell limits"
+    );
+}
+
+#[test]
+fn test_defect_small_buy_cannot_cost_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token_id = generate_address(&env);
+    let admin = generate_address(&env);
+    let contract_id = env.register(BondingCurveContract, ());
+    let client = BondingCurveContractClient::new(&env, &contract_id);
+    // Same parameters used in factory tests.
+    let params = CurveParams {
+        initial_price: 100,
+        steepness: 1,
+        reserve_target: 5_000_000_000_000,
+    };
+    client.initialize(&token_id, &params, &admin);
+
+    let buyer = generate_address(&env);
+    let res = client.try_buy(&buyer, &1i128, &i128::MAX, &u64::MAX);
+    match res {
+        Ok(Ok(cost)) => assert!(
+            cost > 0,
+            "DEFECT: buying 1 token unit succeeded with cost == 0 (tokens_sold = {})",
+            client.get_tokens_sold()
+        ),
+        Ok(Err(_)) | Err(_) => {}
+    }
+}

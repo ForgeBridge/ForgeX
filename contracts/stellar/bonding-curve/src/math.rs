@@ -121,4 +121,35 @@ mod tests {
         let payout = calculate_sell_payout(&params, 1000, 0);
         assert_eq!(cost, payout);
     }
+
+    // Gate 0: Confirm that raw 7-decimal units make the exponent e^(whole tokens)
+    // and the 20-term Taylor truncation badly underprices large values.
+    #[test]
+    fn test_defect_exponent_uses_raw_units_and_20_term_taylor_underprices() {
+        let params = CurveParams {
+            initial_price: 100,
+            steepness: 1,
+            reserve_target: 5_000_000_000_000,
+        };
+        // 30 whole tokens in 7-decimal base units = 30 * SCALE = 300_000_000.
+        // Because steepness=1 multiplies raw units without scaling down by SCALE,
+        // exp_approx sees x = 30 * SCALE (i.e. e^30 ≈ 1.0686e13).
+        // With only 20 Taylor terms, exp_approx(30 * SCALE) severely underprices e^30.
+        let thirty_whole_tokens = 30 * SCALE;
+        let approx = exp_approx(thirty_whole_tokens);
+        // True e^30 * SCALE ≈ 1.068647e20; even 50% of true e^30 is > 5e19.
+        let half_true_e30_scaled: i128 = 50_000_000_000_000_000_000;
+        assert!(
+            approx >= half_true_e30_scaled,
+            "DEFECT: exp_approx(30 * SCALE) = {approx} badly underprices e^30 * SCALE (~1.0686e20)"
+        );
+
+        // And at 10 whole tokens, price already explodes by ~22,026x because
+        // raw 7-decimal units are fed directly into the exponent.
+        let price_at_10_tokens = calculate_price(&params, 10 * SCALE);
+        assert!(
+            price_at_10_tokens < params.initial_price * 100,
+            "DEFECT: price at 10 whole tokens exploded to {price_at_10_tokens} (e^10 * P0)"
+        );
+    }
 }

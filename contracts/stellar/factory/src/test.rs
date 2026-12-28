@@ -736,3 +736,99 @@ fn test_create_token_returns_token_not_found_for_missing_address() {
     let missing = client.try_get_token(&generate_address(&env));
     assert_eq!(missing.unwrap_err().unwrap(), ContractError::TokenNotFound);
 }
+
+// ---------------------------------------------------------------------------
+// Gate 0: Failing tests confirming cross-contract defects before fixing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_defect_buy_and_sell_move_real_xlm_and_tokens() {
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let (_factory_id, factory) = deploy_factory(&env, &admin);
+    let creator = generate_address(&env);
+    let buyer = generate_address(&env);
+
+    // Register a real Stellar Asset Contract (simulating native XLM SAC) and fund buyer.
+    let xlm_admin = generate_address(&env);
+    let xlm_sac = env.register_stellar_asset_contract_v2(xlm_admin);
+    let xlm_id = xlm_sac.address();
+    let xlm_stellar = StellarAssetClient::new(&env, &xlm_id);
+    let xlm = TokenClient::new(&env, &xlm_id);
+    xlm_stellar.mint(&buyer, &1_000_000_000i128);
+
+    let (token_id, curve_id) = factory.create_token(&creator, &make_params(&env, "Real", "REAL"));
+
+    // Buy 10_000_000 base units (1 token) on the deployed curve.
+    let owed: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "buy"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            10_000_000i128.into_val(&env),
+            i128::MAX.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert!(owed > 0);
+
+    // Buyer must actually receive minted tokens, and curve must actually receive XLM.
+    let buyer_tokens: i128 = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "balance_of"),
+        soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
+    );
+    let curve_xlm = xlm.balance(&curve_id);
+
+    assert_eq!(
+        buyer_tokens, 10_000_000,
+        "DEFECT: buy updated counters but minted 0 tokens to buyer"
+    );
+    assert_eq!(
+        curve_xlm, owed,
+        "DEFECT: buy updated counters but transferred 0 XLM to curve"
+    );
+}
+
+#[test]
+fn test_defect_token_admin_is_curve_not_creator() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let (_factory_id, factory) = deploy_factory(&env, &admin);
+    let creator = generate_address(&env);
+    let holder = generate_address(&env);
+
+    let (token_id, curve_id) =
+        factory.create_token(&creator, &make_params(&env, "RugCheck", "RUGC"));
+
+    // Query token metadata to check who is token admin.
+    #[soroban_sdk::contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    struct TokenMeta {
+        pub admin: Address,
+        pub name: String,
+        pub symbol: String,
+        pub decimals: u32,
+        pub max_supply: i128,
+    }
+
+    let meta: TokenMeta = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "metadata"),
+        soroban_sdk::vec![&env],
+    );
+
+    assert_eq!(
+        meta.admin, curve_id,
+        "DEFECT: token admin is creator ({:?}), not curve ({:?}) — creator can admin_transfer, pause, revoke, or upgrade",
+        meta.admin, curve_id
+    );
+
+    // Creator must not be able to pause or seize tokens.
+    let _ = holder;
+}
