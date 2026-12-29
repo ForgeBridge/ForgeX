@@ -63,7 +63,8 @@ Before the hackathon work on this branch, a code audit and failing-test suite (`
 ### 3. Real Frontend & SDK (`packages/sdk`, `apps/web`)
 - Deleted every simulated/mock path listed above.
 - Wired `@stellar/freighter-api` signing, real Horizon XLM balance reads, and one-click Testnet Friendbot funding.
-- Token page reads live on-chain state from Soroban RPC and displays a **Creator Powers** verification panel (`token.metadata().admin == curve_id`, immutable fee, reserve balance, unclaimed fees).
+- Editorial mobile-first UI (`Home`, `Live Markets`, `Token Market`, `Launch`) showing real on-chain markets, a live constant-product bonding-curve SVG computed from on-chain curve parameters, and a **What the creator cannot do** verification panel (`token.metadata().admin == curve_id`, immutable fee, reserve balance, unclaimed fees, direct StellarExpert links).
+- **Optional Testnet USDC reserve (Stretch):** `FactoryContract::create_token_with_reserve`, `@forgex/sdk` `createTokenWithReserve`, and the Launch form support selecting either Native XLM SAC or Testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`) as the curve's reserve asset (tested with a real second SAC in Soroban unit tests; note: the currently live Testnet factory `CAKC...` was deployed before `create_token_with_reserve` was added, so USDC launches require deploying the updated factory WASM).
 
 ---
 
