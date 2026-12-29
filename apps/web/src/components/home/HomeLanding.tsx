@@ -31,7 +31,7 @@ export function HomeLanding() {
     try {
       setError(null)
       const factory = soroban.factory(FACTORY_CONTRACT_ID)
-      const tokens = await factory.getTokens(0, 10)
+      const tokens = await factory.getTokensPaginated(0, 10)
       const rows = await Promise.all(
         tokens.map(async (t) => {
           try {
