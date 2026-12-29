@@ -941,3 +941,77 @@ fn test_defect_token_admin_is_curve_not_creator() {
     );
     assert!(freeze_res.is_err(), "creator must not be able to freeze");
 }
+
+#[test]
+fn test_create_token_with_custom_usdc_reserve_and_trade() {
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let creator = generate_address(&env);
+    let buyer = generate_address(&env);
+
+    // Default factory reserve asset (XLM SAC)
+    let xlm_admin = generate_address(&env);
+    let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin).address();
+    let xlm = TokenClient::new(&env, &xlm_id);
+
+    // Custom reserve asset (Testnet USDC SAC)
+    let usdc_admin = generate_address(&env);
+    let usdc_id = env.register_stellar_asset_contract_v2(usdc_admin).address();
+    let usdc_stellar = StellarAssetClient::new(&env, &usdc_id);
+    let usdc = TokenClient::new(&env, &usdc_id);
+    usdc_stellar.mint(&buyer, &(1_000 * SCALE));
+
+    let (_factory_id, factory) = deploy_factory_with_asset(&env, &admin, &xlm_id);
+    let (token_id, curve_id) = factory.create_token_with_reserve(
+        &creator,
+        &make_params(&env, "UsdcBacked", "USDB"),
+        &usdc_id,
+    );
+
+    // Buy 10_000_000 whole tokens paying real USDC (not XLM).
+    let amount = 10_000_000 * SCALE;
+    let owed: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "buy"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            amount.into_val(&env),
+            i128::MAX.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert!(owed > 0);
+    assert_eq!(usdc.balance(&curve_id), owed);
+    assert_eq!(xlm.balance(&curve_id), 0);
+
+    let buyer_tokens: i128 = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "balance_of"),
+        soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
+    );
+    assert_eq!(buyer_tokens, amount);
+
+    // Sell all tokens back and receive USDC.
+    let net: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "sell"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            amount.into_val(&env),
+            0i128.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert!(net > 0 && net < owed);
+    let buyer_tokens_after: i128 = env.invoke_contract(
+        &token_id,
+        &Symbol::new(&env, "balance_of"),
+        soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
+    );
+    assert_eq!(buyer_tokens_after, 0);
+}

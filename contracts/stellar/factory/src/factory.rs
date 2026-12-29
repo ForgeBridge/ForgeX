@@ -231,6 +231,29 @@ impl FactoryContract {
         creator: Address,
         params: CreateTokenParams,
     ) -> Result<(Address, Address), ContractError> {
+        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
+        Self::create_token_inner(env, creator, params, reserve_asset)
+    }
+
+    /// Forges a new token backed by a caller-selected reserve asset (for example,
+    /// Testnet USDC SAC instead of native XLM SAC). Identical anti-rug guarantees
+    /// apply: the bonding curve is the permanent token admin and the fee is
+    /// immutable and hard-capped at 1%.
+    pub fn create_token_with_reserve(
+        env: Env,
+        creator: Address,
+        params: CreateTokenParams,
+        reserve_asset: Address,
+    ) -> Result<(Address, Address), ContractError> {
+        Self::create_token_inner(env, creator, params, reserve_asset)
+    }
+
+    fn create_token_inner(
+        env: Env,
+        creator: Address,
+        params: CreateTokenParams,
+        reserve_asset: Address,
+    ) -> Result<(Address, Address), ContractError> {
         creator.require_auth();
         Self::validate_params(&params)?;
         if Registry::has_name(&env, &params.name) || Registry::has_symbol(&env, &params.symbol) {
@@ -268,7 +291,6 @@ impl FactoryContract {
             ],
         );
 
-        let reserve_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
         env.invoke_contract::<()>(
             &curve_id,
             &Symbol::new(&env, "initialize"),
