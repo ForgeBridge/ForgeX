@@ -23,6 +23,23 @@ export const BONDING_CURVE_CONTRACT_ID =
   'CD2BJZ7U3XINI6FAS3TNYFPURAFADHI3TOHTGDK2FJXWQ4DZYBHXDVBO'
 export const XLM_SAC_TESTNET =
   'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC'
+export const USDC_SAC_TESTNET =
+  'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
+
+export const RESERVE_ASSETS = {
+  XLM: {
+    symbol: 'XLM',
+    label: 'Native XLM (Testnet SAC)',
+    contractId: XLM_SAC_TESTNET,
+  },
+  USDC: {
+    symbol: 'USDC',
+    label: 'Testnet USDC (Circle SAC)',
+    contractId: USDC_SAC_TESTNET,
+  },
+} as const
+
+export type ReserveAssetKey = keyof typeof RESERVE_ASSETS
 
 export const IPFS_GATEWAY =
   process.env.NEXT_PUBLIC_IPFS_GATEWAY || 'https://gateway.pinata.cloud'

@@ -1,9 +1,8 @@
 import { describe, it, expect, vi } from 'vitest'
 import { metadata } from './layout'
 
-vi.mock('geist/font/sans', () => ({ GeistSans: { variable: '' } }))
 vi.mock('geist/font/mono', () => ({ GeistMono: { variable: '' } }))
-vi.mock('next/font/google', () => ({ Outfit: () => ({ variable: '' }) }))
+vi.mock('next/font/google', () => ({ Archivo: () => ({ variable: '' }) }))
 
 describe('SEO Metadata Configuration', () => {
   it('defines comprehensive OpenGraph and Twitter metadata', () => {

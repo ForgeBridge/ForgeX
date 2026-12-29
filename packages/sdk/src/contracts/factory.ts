@@ -58,6 +58,32 @@ export class FactoryClient {
     }
   }
 
+  /**
+   * Forges a token backed by a custom reserve asset SAC (e.g. Testnet USDC)
+   * instead of the factory's default native XLM SAC.
+   */
+  async createTokenWithReserve(
+    creator: string,
+    params: CreateTokenParams,
+    reserveAsset: string,
+    options: InvokeOptions,
+  ): Promise<{ tokenId: string; curveId: string; hash: string }> {
+    const result = await this.invoke(
+      'create_token_with_reserve',
+      [address(creator), this.encodeCreateTokenParams(params), address(reserveAsset)],
+      options,
+    )
+    this.assertSuccess(result, 'create_token_with_reserve')
+    const native = result.retval
+      ? (scValToNative(result.retval) as unknown[])
+      : []
+    return {
+      tokenId: String(native[0]),
+      curveId: String(native[1]),
+      hash: result.hash,
+    }
+  }
+
   async getReserveAsset(options: ReadOptions = {}): Promise<string> {
     const retval = await this.read('get_reserve_asset', [], options)
     return retval ? String(scValToNative(retval)) : ''

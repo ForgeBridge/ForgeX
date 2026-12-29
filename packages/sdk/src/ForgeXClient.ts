@@ -55,6 +55,22 @@ export class ForgeXClient {
     return this.factory(factoryId).createToken(creator, params, options)
   }
 
+  /** Forge a token backed by a custom reserve asset SAC (e.g., Testnet USDC). */
+  async createTokenWithReserve(
+    factoryId: string,
+    creator: string,
+    params: CreateTokenParams,
+    reserveAsset: string,
+    options: InvokeOptions,
+  ): Promise<{ tokenId: string; curveId: string; hash: string }> {
+    return this.factory(factoryId).createTokenWithReserve(
+      creator,
+      params,
+      reserveAsset,
+      options,
+    )
+  }
+
   /** Highest convenience: fetch a registered token's public record. */
   async getTokenInfo(
     factoryId: string,

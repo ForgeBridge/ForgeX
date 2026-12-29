@@ -1,33 +1,30 @@
 import type { Metadata, Viewport } from 'next'
-import { GeistSans } from 'geist/font/sans'
 import { GeistMono } from 'geist/font/mono'
-import { Outfit } from 'next/font/google'
+import { Archivo } from 'next/font/google'
 import dynamic from 'next/dynamic'
 import '../styles/globals.css'
 
 const ThemeProvider = dynamic(() => import('../components/providers/ThemeProvider').then(m => m.ThemeProvider), { ssr: false })
 const PrivyProvider = dynamic(() => import('../components/providers/PrivyProvider').then(m => m.PrivyProvider), { ssr: false })
 const PrivyWalletBridge = dynamic(() => import('../components/providers/PrivyWalletBridge').then(m => m.PrivyWalletBridge), { ssr: false })
-const PrivyEvmBridge = dynamic(() => import('../components/providers/PrivyEvmBridge').then(m => m.PrivyEvmBridge), { ssr: false })
 const Header = dynamic(() => import('../components/layout/Header').then(m => m.Header), { ssr: false })
 const SiteFooter = dynamic(() => import('../components/layout/SiteFooter').then(m => m.SiteFooter), { ssr: false })
 const WalletErrorBanner = dynamic(() => import('../components/wallet/WalletErrorBanner').then(m => m.WalletErrorBanner), { ssr: false })
 const NetworkMismatchBanner = dynamic(() => import('../components/wallet/NetworkMismatchBanner').then(m => m.NetworkMismatchBanner), { ssr: false })
-const TickerBar = dynamic(() => import('../components/tokens/TickerBar').then(m => m.TickerBar), { ssr: false })
 const EnvValidationBanner = dynamic(() => import('../components/common/EnvValidationBanner').then(m => m.EnvValidationBanner), { ssr: false })
 const ToastContainer = dynamic(() => import('../components/ui/Toast').then(m => m.ToastContainer), { ssr: false })
 
-const displayFont = Outfit({
+const archivoFont = Archivo({
   subsets: ['latin'],
-  weight: ['500', '600', '700', '800'],
-  variable: '--font-display',
+  weight: ['400', '500', '600', '700', '800'],
+  variable: '--font-archivo',
   display: 'swap',
 })
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: dark)', color: '#09090b' },
-    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
+    { media: '(prefers-color-scheme: light)', color: '#EEF1F0' },
+    { media: '(prefers-color-scheme: dark)', color: '#0D1B1E' },
   ],
 }
 
@@ -77,12 +74,12 @@ export default function RootLayout({
   children: React.ReactNode
 }) {
   return (
-    <html lang="en" data-theme="dark" suppressHydrationWarning>
+    <html lang="en" data-theme="light" suppressHydrationWarning>
       <head>
         <link rel="preconnect" href="https://ipfs.io" crossOrigin="anonymous" />
       </head>
       <body
-        className={`${GeistSans.variable} ${GeistMono.variable} ${displayFont.variable} min-h-screen bg-background text-foreground font-sans`}
+        className={`${archivoFont.variable} ${GeistMono.variable} min-h-screen bg-background text-foreground font-sans`}
       >
         <a href="#main-content" className="skip-link">
           Skip to content
@@ -90,9 +87,7 @@ export default function RootLayout({
         <ThemeProvider>
           <PrivyProvider>
           <PrivyWalletBridge />
-          <PrivyEvmBridge />
           <div className="flex flex-col min-h-screen">
-            <TickerBar />
             <Header />
             <EnvValidationBanner />
             <NetworkMismatchBanner />

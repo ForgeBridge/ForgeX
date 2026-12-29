@@ -1,5 +1,5 @@
-import { Journey } from '../components/journey/Journey'
+import { HomeLanding } from '../components/home/HomeLanding'
 
 export default function HomePage() {
-  return <Journey />
+  return <HomeLanding />
 }

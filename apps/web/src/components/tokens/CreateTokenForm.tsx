@@ -9,7 +9,7 @@ import { Input } from '../ui/Input'
 import { useWalletStore } from '../../hooks/useWallet'
 import { useSoroban } from '../../hooks/useSoroban'
 import { useToastStore } from '../../hooks/useToast'
-import { FACTORY_CONTRACT_ID, CURVE_DEFAULTS } from '../../lib/constants'
+import { FACTORY_CONTRACT_ID, CURVE_DEFAULTS, RESERVE_ASSETS, type ReserveAssetKey } from '../../lib/constants'
 
 const steps = [
   { id: 1, label: 'Token Info' },
@@ -31,6 +31,7 @@ export function CreateTokenForm() {
   const [maxSupply, setMaxSupply] = useState('1000000000')
   const [decimals, setDecimals] = useState('7')
   const [feeBps, setFeeBps] = useState(String(CURVE_DEFAULTS.feeRateBps))
+  const [reserveAssetKey, setReserveAssetKey] = useState<ReserveAssetKey>('XLM')
   const [description, setDescription] = useState('')
   const [imageUri, setImageUri] = useState('')
   const [touched, setTouched] = useState<Record<string, boolean>>({})
@@ -139,10 +140,22 @@ export function CreateTokenForm() {
         fee_rate: String(parseInt(feeBps, 10) || 0),
       }
 
-      const result = await soroban.createToken(FACTORY_CONTRACT_ID, address, params, {
-        sourceAccount: address,
-        signers: [signTransaction],
-      })
+      const result =
+        reserveAssetKey === 'XLM'
+          ? await soroban.createToken(FACTORY_CONTRACT_ID, address, params, {
+              sourceAccount: address,
+              signers: [signTransaction],
+            })
+          : await soroban.createTokenWithReserve(
+              FACTORY_CONTRACT_ID,
+              address,
+              params,
+              RESERVE_ASSETS[reserveAssetKey].contractId,
+              {
+                sourceAccount: address,
+                signers: [signTransaction],
+              },
+            )
 
       updateToast(pendingToastId, {
         type: 'success',
@@ -369,11 +382,41 @@ export function CreateTokenForm() {
                 onBlur={() => markTouched('feeBps')}
                 error={touched.feeBps ? errors.feeBps : undefined}
               />
-              <div className="bg-muted/50 border border-border rounded-md p-3 text-xs text-muted-foreground space-y-1">
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium text-foreground block">
+                  Reserve Asset
+                </label>
+                <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Reserve Asset">
+                  {(['XLM', 'USDC'] as ReserveAssetKey[]).map((key) => {
+                    const asset = RESERVE_ASSETS[key]
+                    const active = reserveAssetKey === key
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setReserveAssetKey(key)}
+                        className={`min-h-[48px] px-3 py-2 text-left border-2 transition-colors cursor-pointer ${
+                          active
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-foreground bg-transparent text-foreground hover:border-primary'
+                        }`}
+                      >
+                        <div className="text-sm font-bold">{asset.symbol}</div>
+                        <div className={`text-[11px] ${active ? 'text-primary-foreground/85' : 'text-muted-foreground'}`}>
+                          {asset.label}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              <div className="bg-muted/50 border border-border p-3 text-xs text-muted-foreground space-y-1">
                 <p>
                   <strong className="text-foreground">Constant-Product Curve:</strong>{' '}
-                  2,000 XLM virtual reserve · 1B virtual tokens · 800M curve supply (8,000 XLM
-                  to sell out, 25x price growth).
+                  2,000 {reserveAssetKey} virtual reserve · 1B virtual tokens · 800M curve supply (8,000 {reserveAssetKey}
+                  {' '}to sell out, 25x price growth).
                 </p>
                 <p>
                   <strong className="text-foreground">Anti-Rug Lock:</strong> Curve is set as
@@ -450,6 +493,12 @@ export function CreateTokenForm() {
                 <div className="flex justify-between py-2 border-b border-border">
                   <span className="text-muted-foreground">Max Supply</span>
                   <span className="font-mono font-medium text-foreground">{maxSupply}</span>
+                </div>
+                <div className="flex justify-between py-2 border-b border-border">
+                  <span className="text-muted-foreground">Reserve Asset</span>
+                  <span className="font-mono font-medium text-foreground">
+                    {RESERVE_ASSETS[reserveAssetKey].label}
+                  </span>
                 </div>
                 <div className="flex justify-between py-2 border-b border-border">
                   <span className="text-muted-foreground">Immutable Fee</span>

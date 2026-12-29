@@ -14,7 +14,7 @@ interface ThemeState {
 const STORAGE_KEY = 'forgex_theme'
 
 export const useThemeStore = create<ThemeState>((set, get) => ({
-  theme: 'dark',
+  theme: 'light',
 
   initTheme: () => {
     if (typeof window === 'undefined') return

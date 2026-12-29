@@ -2,20 +2,17 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useParams } from 'next/navigation'
-import { motion } from 'framer-motion'
-import { PriceChart } from '../../../components/trade/PriceChart'
+import { BondingCurveSvg } from '../../../components/trade/BondingCurveSvg'
 import { TradePanel } from '../../../components/trade/TradePanel'
+import { CreatorGuarantees } from '../../../components/tokens/CreatorGuarantees'
 import { PageLoader } from '../../../components/ui/PageLoader'
 import { ErrorView } from '../../../components/ui/ErrorView'
 import { EmptyState } from '../../../components/ui/EmptyState'
-import { TokenDetailHeader } from '../../../components/tokens/TokenDetailHeader'
-import { TokenStatsRow } from '../../../components/tokens/TokenStatsRow'
-import type { TokenStats } from '../../../components/tokens/TokenStatsRow'
 import { usePolling } from '../../../hooks/usePolling'
 import { useWalletStore } from '../../../hooks/useWallet'
 import { useSoroban } from '../../../hooks/useSoroban'
 import { useTradeStore } from '../../../hooks/useBondingCurve'
-import { FACTORY_CONTRACT_ID, SCALE } from '../../../lib/constants'
+import { CURVE_DEFAULTS, FACTORY_CONTRACT_ID, SCALE, XLM_SAC_TESTNET } from '../../../lib/constants'
 
 interface OnChainTokenState {
   name: string
@@ -26,20 +23,31 @@ interface OnChainTokenState {
   creator: string
   createdAt: number
   description?: string
-  imageUri?: string
   tokenAdmin: string
   feeRateBps: number
   reserveAsset: string
-  reserveXlm: string
-  adminFeesXlm: string
+  reserveSymbol: string
+  priceFormatted: string
+  reserveFormatted: string
+  adminFeesFormatted: string
+  circulatingWhole: string
+  totalSupplyWhole: string
+  tokensSoldRaw: bigint
+  virtualReserveRaw: bigint
+  virtualTokenReserveRaw: bigint
+  curveSupplyRaw: bigint
   userTokenBalance: string
-  stats: TokenStats
+}
+
+function getReserveSymbol(reserveAsset: string): string {
+  if (!reserveAsset || reserveAsset === XLM_SAC_TESTNET) return 'XLM'
+  return 'USDC'
 }
 
 export default function TokenDetailPage() {
   const params = useParams()
   const tokenId = (params?.id as string) || ''
-  const { address, fetchBalance, network } = useWalletStore()
+  const { address, fetchBalance } = useWalletStore()
   const soroban = useSoroban()
   const refreshCounter = useTradeStore((state) => state.refreshCounter)
 
@@ -70,16 +78,12 @@ export default function TokenDetailPage() {
       ])
 
       const divisor = Math.pow(10, info.decimals || 7)
-      const priceXlm = (Number(curveInfo.price) / SCALE).toFixed(7)
-      const marketCapXlm = (Number(curveInfo.market_cap) / SCALE).toLocaleString(
+      const priceFormatted = (Number(curveInfo.price) / SCALE).toFixed(7)
+      const reserveFormatted = (Number(curveInfo.reserve) / SCALE).toLocaleString(
         'en-US',
         { maximumFractionDigits: 4 },
       )
-      const reserveXlm = (Number(curveInfo.reserve) / SCALE).toLocaleString(
-        'en-US',
-        { maximumFractionDigits: 4 },
-      )
-      const adminFeesXlm = (Number(curveInfo.admin_fees) / SCALE).toLocaleString(
+      const adminFeesFormatted = (Number(curveInfo.admin_fees) / SCALE).toLocaleString(
         'en-US',
         { maximumFractionDigits: 6 },
       )
@@ -101,21 +105,20 @@ export default function TokenDetailPage() {
         creator: info.creator,
         createdAt: info.created_at,
         description: info.description || undefined,
-        imageUri: info.image_uri || undefined,
         tokenAdmin: tokenMeta.admin,
         feeRateBps: Number(curveInfo.fee_rate),
         reserveAsset: curveInfo.reserve_asset,
-        reserveXlm,
-        adminFeesXlm,
+        reserveSymbol: getReserveSymbol(curveInfo.reserve_asset),
+        priceFormatted,
+        reserveFormatted,
+        adminFeesFormatted,
+        circulatingWhole,
+        totalSupplyWhole,
+        tokensSoldRaw: BigInt(curveInfo.tokens_sold || '0'),
+        virtualReserveRaw: CURVE_DEFAULTS.virtualXlmReserve,
+        virtualTokenReserveRaw: CURVE_DEFAULTS.virtualTokenReserve,
+        curveSupplyRaw: CURVE_DEFAULTS.curveSupply,
         userTokenBalance,
-        stats: {
-          price: priceXlm,
-          marketCap: marketCapXlm,
-          reserveBalance: reserveXlm,
-          totalSupply: totalSupplyWhole,
-          circulatingSupply: circulatingWhole,
-          graduationThreshold: '8,000',
-        },
       })
       setError(null)
     } catch (err: unknown) {
@@ -127,7 +130,7 @@ export default function TokenDetailPage() {
     }
   }, [tokenId, soroban, address])
 
-  const { refresh, isPolling } = usePolling(
+  const { refresh } = usePolling(
     useCallback(async () => {
       await Promise.all([fetchTokenData(), fetchBalance()])
     }, [fetchTokenData, fetchBalance]),
@@ -140,7 +143,7 @@ export default function TokenDetailPage() {
 
   if (loading) {
     return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <div className="max-w-[1180px] mx-auto px-4 sm:px-8 py-12">
         <PageLoader message="Reading token & curve state from Soroban..." />
       </div>
     )
@@ -148,7 +151,7 @@ export default function TokenDetailPage() {
 
   if (error) {
     return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <div className="max-w-[1180px] mx-auto px-4 sm:px-8 py-12">
         <ErrorView
           title="Failed to load token"
           message={error}
@@ -161,102 +164,120 @@ export default function TokenDetailPage() {
 
   if (!tokenData) {
     return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <div className="max-w-[1180px] mx-auto px-4 sm:px-8 py-12">
         <EmptyState
           title="Token Not Found"
           description={`No token registered on the factory matching "${tokenId}".`}
-          actionLabel="Explore Tokens"
+          actionLabel="See live markets"
           actionHref="/explore"
         />
       </div>
     )
   }
 
-  const adminIsCurve = tokenData.tokenAdmin === tokenData.curveId
-
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
-      <motion.div
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.3 }}
-      >
-        <TokenDetailHeader
-          metadata={tokenData}
-          network={network}
-          isLive={isPolling}
-        />
-      </motion.div>
-
-      <motion.div
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.3, delay: 0.05 }}
-      >
-        <TokenStatsRow stats={tokenData.stats} />
-      </motion.div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <div className="lg:col-span-2 space-y-5">
-          {/* On-Chain Creator Powers Verification Panel */}
-          <div className="bg-card rounded-lg border border-border p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">
-                Creator Powers (Read Live From Chain)
-              </h2>
-              <span
-                className={`text-xs font-mono px-2 py-0.5 rounded border ${
-                  adminIsCurve
-                    ? 'bg-success/10 text-success border-success/30'
-                    : 'bg-destructive/10 text-destructive border-destructive/30'
-                }`}
+    <div className="max-w-[1180px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
+      {/* Desktop: 2-column layout (Token market). Mobile: Name -> Curve -> Trade -> Creator Guarantees (Token, phone). */}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 lg:gap-10 items-start">
+        {/* Title + Live Curve */}
+        <div className="space-y-5">
+          <div>
+            <div className="flex flex-wrap items-baseline gap-3">
+              <h1
+                className="m-0 font-extrabold text-foreground leading-none text-[40px] sm:text-[64px]"
+                style={{ fontStretch: '70%' }}
               >
-                {adminIsCurve ? 'Verified Non-Ruggable' : 'Warning: External Admin'}
+                {tokenData.name}
+              </h1>
+              <span className="text-lg font-mono font-bold text-muted-foreground">
+                ${tokenData.symbol}
               </span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="bg-muted/40 rounded-md p-3 border border-border/60 space-y-1">
-                <div className="text-muted-foreground">Token Admin</div>
-                <div className="font-mono text-foreground break-all">
-                  {tokenData.tokenAdmin}
-                </div>
-                <div className="text-[11px] text-success">
-                  {adminIsCurve
-                    ? 'Matches bonding curve — creator cannot mint, seize, pause, freeze, or upgrade.'
-                    : 'Does not match curve contract.'}
-                </div>
-              </div>
-              <div className="bg-muted/40 rounded-md p-3 border border-border/60 space-y-1">
-                <div className="text-muted-foreground">Immutable Fee & Reserve</div>
-                <div className="font-mono text-foreground">
-                  Fee: {(tokenData.feeRateBps / 100).toFixed(2)}% ({tokenData.feeRateBps}{' '}
-                  bps, max 1%)
-                </div>
-                <div className="font-mono text-foreground">
-                  Reserve: {tokenData.reserveXlm} XLM · Unclaimed fees:{' '}
-                  {tokenData.adminFeesXlm} XLM
-                </div>
-                <div className="text-[11px] text-muted-foreground">
-                  Selling is always enabled; fees cannot be raised after launch.
-                </div>
-              </div>
-            </div>
+            <p className="mt-2 text-base sm:text-[20px] font-mono text-foreground">
+              {tokenData.priceFormatted} {tokenData.reserveSymbol} each,{' '}
+              {tokenData.reserveFormatted} {tokenData.reserveSymbol} in reserve
+            </p>
+            {tokenData.description && (
+              <p className="mt-2 text-sm text-muted-foreground max-w-xl">
+                {tokenData.description}
+              </p>
+            )}
           </div>
 
-          <PriceChart
-            symbol={tokenData.symbol}
-            currentPrice={tokenData.stats.price}
+          <BondingCurveSvg
+            virtualReserve={tokenData.virtualReserveRaw}
+            virtualTokenReserve={tokenData.virtualTokenReserveRaw}
+            curveSupply={tokenData.curveSupplyRaw}
+            tokensSold={tokenData.tokensSoldRaw}
+            reserveSymbol={tokenData.reserveSymbol}
           />
+
+          {/* Mobile Trade Panel (matches "Token, phone" order: Curve -> Trade -> Creator Guarantees) */}
+          <div className="lg:hidden">
+            <TradePanel
+              curveContractId={tokenData.curveId}
+              tokenSymbol={tokenData.symbol}
+              tokenDecimals={tokenData.decimals}
+              tokenPrice={tokenData.priceFormatted}
+              userBalance={tokenData.userTokenBalance}
+              reserveSymbol={tokenData.reserveSymbol}
+              onTradeSuccess={() => {
+                fetchTokenData()
+                fetchBalance()
+              }}
+            />
+          </div>
+
+          {/* On-Chain Creator Guarantees Panel */}
+          <CreatorGuarantees
+            tokenId={tokenData.tokenId}
+            curveId={tokenData.curveId}
+            tokenAdmin={tokenData.tokenAdmin}
+            feeRateBps={tokenData.feeRateBps}
+            reserveFormatted={tokenData.reserveFormatted}
+            adminFeesFormatted={tokenData.adminFeesFormatted}
+            reserveSymbol={tokenData.reserveSymbol}
+            size="market"
+          />
+
+          {/* Compact On-Chain Contract Metadata */}
+          <div className="pt-4 border-t border-border text-xs font-mono text-muted-foreground flex flex-wrap gap-x-6 gap-y-2">
+            <span>
+              Sold: {tokenData.circulatingWhole} / {tokenData.totalSupplyWhole}{' '}
+              {tokenData.symbol}
+            </span>
+            <a
+              href={`https://stellar.expert/explorer/testnet/contract/${tokenData.tokenId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-foreground hover:text-primary underline"
+            >
+              Token contract ↗
+            </a>
+            <a
+              href={`https://stellar.expert/explorer/testnet/contract/${tokenData.curveId}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-foreground hover:text-primary underline"
+            >
+              Curve contract ↗
+            </a>
+          </div>
         </div>
 
-        <div className="lg:col-span-1">
+        {/* Desktop Sticky Trade Panel */}
+        <div className="hidden lg:block lg:sticky lg:top-24">
           <TradePanel
             curveContractId={tokenData.curveId}
             tokenSymbol={tokenData.symbol}
             tokenDecimals={tokenData.decimals}
-            tokenPrice={tokenData.stats.price}
+            tokenPrice={tokenData.priceFormatted}
             userBalance={tokenData.userTokenBalance}
-            onTradeSuccess={fetchTokenData}
+            reserveSymbol={tokenData.reserveSymbol}
+            onTradeSuccess={() => {
+              fetchTokenData()
+              fetchBalance()
+            }}
           />
         </div>
       </div>

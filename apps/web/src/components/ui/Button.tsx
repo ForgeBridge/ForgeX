@@ -13,24 +13,24 @@ export function Button({
   ...props
 }: ButtonProps) {
   const base =
-    'inline-flex items-center justify-center font-semibold tracking-tight rounded-md transition-colors transition-transform duration-150 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background cursor-pointer'
+    'inline-flex items-center justify-center font-bold tracking-tight transition-colors disabled:opacity-50 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background cursor-pointer'
 
   const variants = {
     primary:
-      'bg-primary text-primary-foreground hover:bg-primary-hover active:bg-primary-active',
+      'bg-primary text-primary-foreground border-2 border-primary hover:bg-primary-hover hover:border-primary-hover',
     secondary:
-      'bg-secondary text-secondary-foreground border border-border hover:bg-accent',
+      'bg-transparent text-foreground border-2 border-foreground hover:border-primary hover:text-primary',
     ghost: 'text-muted-foreground hover:text-foreground hover:bg-muted',
     danger:
-      'bg-destructive text-destructive-foreground hover:bg-destructive/90 active:bg-destructive/80',
+      'bg-destructive text-destructive-foreground border-2 border-destructive hover:bg-destructive/90',
     forge:
-      'bg-transparent border border-forge/40 text-forge hover:bg-forge/10 hover:border-forge/60 active:bg-forge/20',
+      'bg-transparent border-2 border-foreground text-foreground hover:border-primary hover:text-primary',
   }
 
   const sizes = {
-    sm: 'h-8 px-3 text-xs min-h-[32px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:px-4',
-    md: 'h-9 px-4 text-sm min-h-[36px] [@media(pointer:coarse)]:min-h-[44px]',
-    lg: 'h-11 px-6 text-sm min-h-[44px]',
+    sm: 'min-h-[40px] px-4 text-sm',
+    md: 'min-h-[48px] px-6 text-base',
+    lg: 'min-h-[48px] px-6 text-base',
   }
 
   return (
