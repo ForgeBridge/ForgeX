@@ -70,12 +70,13 @@ export function TradePanel({
       {!isConnected && (
         <div className="bg-muted border border-border rounded-md p-3 text-xs text-muted-foreground flex items-center justify-between gap-2">
           <span>Connect wallet to trade ${tokenSymbol}</span>
-          <Link
-            href="/auth"
+          <button
+            type="button"
+            onClick={connect}
             className="font-semibold text-primary hover:underline shrink-0"
           >
             Connect
-          </Link>
+          </button>
         </div>
       )}
 
