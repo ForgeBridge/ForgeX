@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { CreatorGuarantees } from '../tokens/CreatorGuarantees'
 import { useSoroban } from '../../hooks/useSoroban'
 import { useWalletStore } from '../../hooks/useWallet'
-import { FACTORY_CONTRACT_ID, SCALE } from '../../lib/constants'
+import { FACTORY_CONTRACT_ID, SCALE, USDC_SAC_TESTNET } from '../../lib/constants'
 
 interface LiveMarketRow {
   tokenId: string
@@ -45,7 +45,7 @@ export function HomeLanding() {
               reserve: (Number(curve.reserve) / SCALE).toLocaleString('en-US', {
                 maximumFractionDigits: 4,
               }),
-              reserveSymbol: 'XLM',
+              reserveSymbol: curve.reserve_asset === USDC_SAC_TESTNET ? 'USDC' : 'XLM',
             }
           } catch {
             return {
