@@ -26,13 +26,13 @@ describe('Header Component', () => {
     })
   })
 
-  it('renders desktop brand and navigation links', () => {
+  it('renders desktop brand, testnet notice, and navigation links', () => {
     render(<Header />)
-    expect(screen.getByText('ForgeX')).toBeInTheDocument()
-    expect(screen.getAllByRole('link', { name: 'Explore' }).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('link', { name: 'Create' }).length).toBeGreaterThan(0)
+    expect(screen.getByText('FORGEX')).toBeInTheDocument()
+    expect(screen.getByText(/Stellar testnet, unaudited/i)).toBeInTheDocument()
+    expect(screen.getAllByRole('link', { name: 'Markets' }).length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('link', { name: 'Launch' }).length).toBeGreaterThan(0)
     expect(screen.getAllByRole('link', { name: 'Dashboard' }).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('link', { name: 'Settings' }).length).toBeGreaterThan(0)
   })
 
   it('toggles mobile menu drawer on hamburger button click', async () => {
@@ -40,17 +40,17 @@ describe('Header Component', () => {
 
     const menuButton = screen.getByRole('button', { name: 'Open menu' })
     expect(menuButton).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.getAllByRole('link', { name: 'Explore' })).toHaveLength(1)
+    expect(screen.getAllByRole('link', { name: 'Markets' })).toHaveLength(1)
 
     fireEvent.click(menuButton)
     expect(screen.getByRole('button', { name: 'Close menu' })).toHaveAttribute('aria-expanded', 'true')
     await waitFor(() => {
-      expect(screen.getAllByRole('link', { name: 'Explore' })).toHaveLength(2)
+      expect(screen.getAllByRole('link', { name: 'Markets' })).toHaveLength(2)
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Close menu' }))
     await waitFor(() => {
-      expect(screen.getAllByRole('link', { name: 'Explore' })).toHaveLength(1)
+      expect(screen.getAllByRole('link', { name: 'Markets' })).toHaveLength(1)
     })
   })
 
@@ -59,12 +59,12 @@ describe('Header Component', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Open menu' }))
     await waitFor(() => {
-      expect(screen.getAllByRole('link', { name: 'Explore' })).toHaveLength(2)
+      expect(screen.getAllByRole('link', { name: 'Markets' })).toHaveLength(2)
     })
 
     fireEvent.keyDown(document, { key: 'Escape' })
     await waitFor(() => {
-      expect(screen.getAllByRole('link', { name: 'Explore' })).toHaveLength(1)
+      expect(screen.getAllByRole('link', { name: 'Markets' })).toHaveLength(1)
     })
   })
 })

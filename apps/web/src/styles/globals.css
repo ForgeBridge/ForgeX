@@ -23,88 +23,86 @@
    ═══════════════════════════════════════════════════════════ */
 
 :root {
-  /* Radii */
-  --radius-sm: 0.25rem;
-  --radius-md: 0.5rem;
-  --radius-lg: 0.75rem;
+  /* Crisp editorial radii */
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
 
-  /* Forge ember accent (pump.fun-on-Stellar identity: Stellar blue = trust,
-     ember orange = forge/launch CTA). Resolved by ui-ux-pro-max design-system. */
-  --forge: #ea580c;
-  --forge-hover: #c2410c;
-  --forge-foreground: #ffffff;
+  --forge: #C2410C;
+  --forge-hover: #9A3412;
+  --forge-foreground: #FFFFFF;
 }
 
-/* ── Dark Theme (Default) ── */
+/* ── Editorial Light Theme (Default — matches ForgeX redesign) ── */
 :root,
-[data-theme="dark"] {
-  --background: #09090b;
-  --foreground: #fafafa;
-  --card: #18181b;
-  --card-foreground: #fafafa;
-  --popover: #18181b;
-  --popover-foreground: #fafafa;
-  --primary: #2563eb;
-  --primary-foreground: #ffffff;
-  --primary-hover: #1d4ed8;
-  --primary-active: #1e40af;
-  --secondary: #27272a;
-  --secondary-foreground: #fafafa;
-  --muted: #27272a;
-  --muted-foreground: #a1a1aa;
-  --accent: #27272a;
-  --accent-foreground: #fafafa;
-  --destructive: #dc2626;
-  --destructive-foreground: #ffffff;
-  --border: #27272a;
-  --input: #27272a;
-  --ring: #3f3f46;
-  --success: #16a34a;
-  --warning: #eab308;
-  --forge: #ea580c;
-  --forge-hover: #c2410c;
-  --forge-foreground: #ffffff;
+[data-theme="light"] {
+  --background: #EEF1F0;
+  --foreground: #0D1B1E;
+  --card: #FFFFFF;
+  --card-foreground: #0D1B1E;
+  --popover: #FFFFFF;
+  --popover-foreground: #0D1B1E;
+  --primary: #C2410C;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #9A3412;
+  --primary-active: #7C2D12;
+  --secondary: #EEF1F0;
+  --secondary-foreground: #0D1B1E;
+  --muted: #E2E7E5;
+  --muted-foreground: #4B5D5B;
+  --accent: #E2E7E5;
+  --accent-foreground: #0D1B1E;
+  --destructive: #B91C1C;
+  --destructive-foreground: #FFFFFF;
+  --border: #9AA8A6;
+  --input: #0D1B1E;
+  --ring: #C2410C;
+  --success: #15803D;
+  --warning: #B45309;
+  --forge: #C2410C;
+  --forge-hover: #9A3412;
+  --forge-foreground: #FFFFFF;
 
   /* Chart colors */
-  --chart-up: #16a34a;
-  --chart-down: #dc2626;
-  --chart-line: #2563eb;
-  --chart-area: rgba(37, 99, 235, 0.08);
+  --chart-up: #15803D;
+  --chart-down: #B91C1C;
+  --chart-line: #0D1B1E;
+  --chart-area: rgba(194, 65, 12, 0.14);
 }
 
-/* ── Light Theme ── */
-[data-theme="light"] {
-  --background: #ffffff;
-  --foreground: #09090b;
-  --card: #ffffff;
-  --card-foreground: #09090b;
-  --popover: #ffffff;
-  --popover-foreground: #09090b;
-  --primary: #2563eb;
-  --primary-foreground: #ffffff;
-  --primary-hover: #1d4ed8;
-  --primary-active: #1e40af;
-  --secondary: #f4f4f5;
-  --secondary-foreground: #09090b;
-  --muted: #f4f4f5;
-  --muted-foreground: #71717a;
-  --accent: #f4f4f5;
-  --accent-foreground: #09090b;
-  --destructive: #dc2626;
-  --destructive-foreground: #ffffff;
-  --border: #e4e4e7;
-  --input: #e4e4e7;
-  --ring: #d4d4d8;
-  --success: #16a34a;
-  --warning: #eab308;
-  --forge: #ea580c;
-  --forge-hover: #c2410c;
-  --forge-foreground: #ffffff;
+/* ── Dark Theme Counterpart ── */
+[data-theme="dark"] {
+  --background: #0D1B1E;
+  --foreground: #EEF1F0;
+  --card: #132529;
+  --card-foreground: #EEF1F0;
+  --popover: #132529;
+  --popover-foreground: #EEF1F0;
+  --primary: #EA580C;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #C2410C;
+  --primary-active: #9A3412;
+  --secondary: #1A3035;
+  --secondary-foreground: #EEF1F0;
+  --muted: #1A3035;
+  --muted-foreground: #9AA8A6;
+  --accent: #1A3035;
+  --accent-foreground: #EEF1F0;
+  --destructive: #DC2626;
+  --destructive-foreground: #FFFFFF;
+  --border: #2C464C;
+  --input: #9AA8A6;
+  --ring: #EA580C;
+  --success: #22C55E;
+  --warning: #EAB308;
+  --forge: #EA580C;
+  --forge-hover: #C2410C;
+  --forge-foreground: #FFFFFF;
 
-  --chart-up: #16a34a;
-  --chart-down: #dc2626;
-  --chart-line: #2563eb;
-  --chart-area: rgba(37, 99, 235, 0.06);
+  --chart-up: #22C55E;
+  --chart-down: #DC2626;
+  --chart-line: #EEF1F0;
+  --chart-area: rgba(234, 88, 12, 0.2);
 }
 
 /* ── Base Styles ── */
