@@ -10,12 +10,12 @@ ForgeX is a Soroban smart-contract token launchpad on **Stellar Testnet** where 
 
 Most bonding-curve token launchpads let token creators retain admin keys or mutable curve parameters. A malicious creator can mint unlimited tokens, pause selling, freeze holders, set 100% sell fees, or drain reserves—trapping buyers in a honeypot.
 
-## Who It Is For (Unvalidated Hypothesis)
+## Who It Is For
 
-*Note: We have not yet onboarded external users or measured traction. The target user below is an unvalidated hypothesis.*
+- **First target user:** Open-source maintainers and project builders in the **Drips Stellar community** who want to launch a community or project token on Stellar with zero upfront liquidity while giving contributors and early supporters an on-chain, verifiable guarantee that the creator cannot rug the token or block exits.
+- **Traders / community supporters** who want to inspect a single on-chain **What the creator cannot do** panel (`token.metadata().admin == curve_id`, immutable fee <= 1%, real XLM/USDC reserve) before buying.
 
-- **Hypothesis:** Independent Stellar community builders and hackathon/ecosystem project launchers who want to launch a tradeable token with zero upfront liquidity while giving buyers an on-chain, verifiable guarantee that the creator cannot rug the token or block exits.
-- **Traders / early buyers** who want to inspect a single on-chain "Creator Powers" panel (`token.metadata().admin == curve_id`, immutable fee <= 1%, real XLM reserve) before buying.
+*Traction status: Testnet prototype — no external Drips Stellar community launches or adoption metrics yet (target user hypothesis to be validated on Testnet).*
 
 ---
 

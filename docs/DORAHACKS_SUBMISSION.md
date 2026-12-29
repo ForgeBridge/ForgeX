@@ -23,8 +23,9 @@ ForgeX deploys a paired SEP-41 token and constant-product virtual-reserve bondin
 - **On-chain transparency:** Every token page renders the exact constant-product price curve SVG from live on-chain parameters and a **What the creator cannot do** panel read directly from Soroban RPC (`token.metadata().admin == curve_id`, immutable fee, reserve balance, unclaimed fees, with direct StellarExpert links).
 - **Optional Testnet USDC reserve:** Factory (`create_token_with_reserve`), SDK, and Launch UI support choosing Testnet USDC SAC in addition to native XLM SAC (verified with a real second SAC in Soroban unit tests).
 
-### Target User (Hypothesis)
-*Unvalidated hypothesis (no external user traction yet):* Stellar community builders and hackathon/ecosystem teams who want to launch a tradeable token with zero upfront liquidity while giving buyers an on-chain, verifiable guarantee that the creator cannot rug the token or block exits.
+### Target User
+- **First target user:** Open-source maintainers and project builders in the **Drips Stellar community** who want to launch a community or project token on Stellar with zero upfront liquidity while giving contributors and supporters an on-chain, verifiable guarantee that the creator cannot mint extra supply, seize tokens, freeze trading, or hike fees.
+- **Traction status:** Testnet prototype — no external community launches or user metrics yet (hypothesis to be validated with Drips Stellar community builders).
 
 ### What Was Built During the Hackathon (14–29 December 2026)
 - **Pre-existing work (before 14 Dec 2026):** up to commit `9b6e587` (repo scaffold, SEP-41 token shell, exponential accounting prototype, UI shell with simulated trades and mock data).
