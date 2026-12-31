@@ -34,6 +34,10 @@ export const metadata: Metadata = {
     default: 'ForgeX — Launch & Trade Tokens on Stellar',
     template: '%s | ForgeX',
   },
+  icons: {
+    icon: '/forgex-logo.png',
+    apple: '/forgex-logo.png',
+  },
   description:
     'Zero-liquidity fair launches on Stellar. Launch and trade bonding curve tokens with Soroban smart contracts.',
   keywords: [

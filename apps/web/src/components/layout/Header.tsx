@@ -39,9 +39,17 @@ export function Header() {
         <div className="flex items-center gap-6">
           <Link
             href="/"
-            className="text-[22px] font-extrabold tracking-[0.12em] uppercase text-foreground hover:text-primary transition-colors"
+            className="flex items-center gap-2.5 text-[22px] font-extrabold tracking-[0.12em] uppercase text-foreground hover:text-primary transition-colors"
           >
-            FORGEX
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/forgex-logo.png"
+              alt=""
+              width={28}
+              height={28}
+              className="w-7 h-7 shrink-0"
+            />
+            <span>FORGEX</span>
           </Link>
 
           <nav aria-label="Primary" className="hidden md:flex items-center gap-5">

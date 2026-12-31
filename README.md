@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./apps/web/public/forgex-logo.png" alt="ForgeX Logo" width="72" height="72" />
+</p>
+
 # ForgeX — Non-Ruggable Bonding Curve Launchpad on Stellar
 
 > **Unaudited, testnet only.** Do not use with real funds or mainnet accounts.
