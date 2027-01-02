@@ -12,7 +12,8 @@ import { usePolling } from '../../../hooks/usePolling'
 import { useWalletStore } from '../../../hooks/useWallet'
 import { useSoroban } from '../../../hooks/useSoroban'
 import { useTradeStore } from '../../../hooks/useBondingCurve'
-import { CURVE_DEFAULTS, FACTORY_CONTRACT_ID, SCALE, XLM_SAC_TESTNET } from '../../../lib/constants'
+import { CURVE_DEFAULTS, FACTORY_CONTRACT_ID, SCALE } from '../../../lib/constants'
+import { getKnownReserveSymbol, UNKNOWN_RESERVE_SYMBOL } from '../../../lib/reserve'
 
 interface OnChainTokenState {
   name: string
@@ -27,6 +28,7 @@ interface OnChainTokenState {
   feeRateBps: number
   reserveAsset: string
   reserveSymbol: string
+  isReserveKnown: boolean
   priceFormatted: string
   reserveFormatted: string
   adminFeesFormatted: string
@@ -39,9 +41,20 @@ interface OnChainTokenState {
   userTokenBalance: string
 }
 
-function getReserveSymbol(reserveAsset: string): string {
-  if (!reserveAsset || reserveAsset === XLM_SAC_TESTNET) return 'XLM'
-  return 'USDC'
+function UnknownReserveWarning({ reserveAsset }: { reserveAsset: string }) {
+  return (
+    <div
+      role="alert"
+      className="border-2 border-destructive bg-card p-5 space-y-2 text-sm text-foreground"
+    >
+      <p className="font-bold text-destructive">Trading disabled: unknown reserve asset</p>
+      <p>
+        This market does not use XLM or USDC. Its reserve is an unrecognised contract
+        that could take other assets from your wallet when you sign a trade.
+      </p>
+      <p className="font-mono text-xs break-all">{reserveAsset || 'No reserve reported'}</p>
+    </div>
+  )
 }
 
 export default function TokenDetailPage() {
@@ -77,6 +90,7 @@ export default function TokenDetailPage() {
           : Promise.resolve('0'),
       ])
 
+      const knownReserveSymbol = getKnownReserveSymbol(curveInfo.reserve_asset)
       const divisor = Math.pow(10, info.decimals || 7)
       const priceFormatted = (Number(curveInfo.price) / SCALE).toFixed(7)
       const reserveFormatted = (Number(curveInfo.reserve) / SCALE).toLocaleString(
@@ -108,7 +122,8 @@ export default function TokenDetailPage() {
         tokenAdmin: tokenMeta.admin,
         feeRateBps: Number(curveInfo.fee_rate),
         reserveAsset: curveInfo.reserve_asset,
-        reserveSymbol: getReserveSymbol(curveInfo.reserve_asset),
+        reserveSymbol: knownReserveSymbol ?? UNKNOWN_RESERVE_SYMBOL,
+        isReserveKnown: knownReserveSymbol !== null,
         priceFormatted,
         reserveFormatted,
         adminFeesFormatted,
@@ -214,18 +229,22 @@ export default function TokenDetailPage() {
 
           {/* Mobile Trade Panel (matches "Token, phone" order: Curve -> Trade -> Creator Guarantees) */}
           <div className="lg:hidden">
-            <TradePanel
-              curveContractId={tokenData.curveId}
-              tokenSymbol={tokenData.symbol}
-              tokenDecimals={tokenData.decimals}
-              tokenPrice={tokenData.priceFormatted}
-              userBalance={tokenData.userTokenBalance}
-              reserveSymbol={tokenData.reserveSymbol}
-              onTradeSuccess={() => {
-                fetchTokenData()
-                fetchBalance()
-              }}
-            />
+            {tokenData.isReserveKnown ? (
+              <TradePanel
+                curveContractId={tokenData.curveId}
+                tokenSymbol={tokenData.symbol}
+                tokenDecimals={tokenData.decimals}
+                tokenPrice={tokenData.priceFormatted}
+                userBalance={tokenData.userTokenBalance}
+                reserveSymbol={tokenData.reserveSymbol}
+                onTradeSuccess={() => {
+                  fetchTokenData()
+                  fetchBalance()
+                }}
+              />
+            ) : (
+              <UnknownReserveWarning reserveAsset={tokenData.reserveAsset} />
+            )}
           </div>
 
           {/* On-Chain Creator Guarantees Panel */}
@@ -237,6 +256,7 @@ export default function TokenDetailPage() {
             reserveFormatted={tokenData.reserveFormatted}
             adminFeesFormatted={tokenData.adminFeesFormatted}
             reserveSymbol={tokenData.reserveSymbol}
+            isReserveKnown={tokenData.isReserveKnown}
             size="market"
           />
 
@@ -267,18 +287,22 @@ export default function TokenDetailPage() {
 
         {/* Desktop Sticky Trade Panel */}
         <div className="hidden lg:block lg:sticky lg:top-24">
-          <TradePanel
-            curveContractId={tokenData.curveId}
-            tokenSymbol={tokenData.symbol}
-            tokenDecimals={tokenData.decimals}
-            tokenPrice={tokenData.priceFormatted}
-            userBalance={tokenData.userTokenBalance}
-            reserveSymbol={tokenData.reserveSymbol}
-            onTradeSuccess={() => {
-              fetchTokenData()
-              fetchBalance()
-            }}
-          />
+          {tokenData.isReserveKnown ? (
+            <TradePanel
+              curveContractId={tokenData.curveId}
+              tokenSymbol={tokenData.symbol}
+              tokenDecimals={tokenData.decimals}
+              tokenPrice={tokenData.priceFormatted}
+              userBalance={tokenData.userTokenBalance}
+              reserveSymbol={tokenData.reserveSymbol}
+              onTradeSuccess={() => {
+                fetchTokenData()
+                fetchBalance()
+              }}
+            />
+          ) : (
+            <UnknownReserveWarning reserveAsset={tokenData.reserveAsset} />
+          )}
         </div>
       </div>
     </div>

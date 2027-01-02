@@ -68,7 +68,7 @@ Before the hackathon work on this branch, a code audit and failing-test suite (`
 - Deleted every simulated/mock path listed above.
 - Wired `@stellar/freighter-api` signing, real Horizon XLM balance reads, and one-click Testnet Friendbot funding.
 - Editorial mobile-first UI (`Home`, `Live Markets`, `Token Market`, `Launch`) showing real on-chain markets, a live constant-product bonding-curve SVG computed from on-chain curve parameters, and a **What the creator cannot do** verification panel (`token.metadata().admin == curve_id`, immutable fee, reserve balance, unclaimed fees, direct StellarExpert links).
-- **Optional Testnet USDC reserve (Stretch):** `FactoryContract::create_token_with_reserve`, `@forgex/sdk` `createTokenWithReserve`, and the Launch form support selecting either Native XLM SAC or Testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`) as the curve's reserve asset (tested with a real second SAC in Soroban unit tests; note: the currently live Testnet factory `CAKC...` was deployed before `create_token_with_reserve` was added, so USDC launches require deploying the updated factory WASM).
+- **Optional Testnet USDC reserve (Stretch):** `FactoryContract::create_token_with_reserve`, `@forgex/sdk` `createTokenWithReserve`, and the Launch form support selecting either Native XLM SAC or Testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`) as the curve's reserve asset (tested with a real second SAC in Soroban unit tests; note: the currently live Testnet factory `CAKC...` was deployed before `create_token_with_reserve` was added, so USDC launches require deploying the updated factory WASM and approving the USDC SAC with `set_reserve_allowed`).
 
 ---
 
@@ -134,6 +134,7 @@ npm run dev:web   # http://localhost:3000
   1. `set_token_wasm` / `set_curve_wasm` — changes the WASM hashes used for *future* `create_token` deployments only (existing tokens and curves are unaffected).
   2. `remove_token` — removes a token from the factory's on-chain registry index only (deployed token and curve contracts keep working and holders can always sell).
   3. `set_admin` — transfers the factory admin role to another existing address.
+  4. `set_reserve_allowed` — approves or withdraws non-default reserve assets for *future* launches only. `create_token_with_reserve` rejects every other reserve, because a malicious reserve contract could drain buyers.
 - **No DEX graduation:** When `tokens_sold == curve_supply`, further buys stop and holders can still sell back into the reserve. Automatic graduation to an external Stellar DEX is intentionally out of scope.
 - **No historical chart indexer:** The token detail page reads live spot price directly from Soroban RPC and shows an honest empty state when no historical series is indexed.
 

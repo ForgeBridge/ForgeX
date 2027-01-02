@@ -55,7 +55,7 @@ export class ForgeXClient {
     return this.factory(factoryId).createToken(creator, params, options)
   }
 
-  /** Forge a token backed by a custom reserve asset SAC (e.g., Testnet USDC). */
+  /** Forge a token backed by an admin-approved reserve asset SAC (e.g., Testnet USDC). */
   async createTokenWithReserve(
     factoryId: string,
     creator: string,

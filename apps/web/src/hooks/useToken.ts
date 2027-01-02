@@ -8,6 +8,7 @@ import {
   FACTORY_CONTRACT_ID,
   SCALE,
 } from '../lib/constants'
+import { getKnownReserveSymbol, UNKNOWN_RESERVE_SYMBOL } from '../lib/reserve'
 
 export interface TokenItem {
   name: string
@@ -63,6 +64,7 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
           let price = '0'
           let marketCap = '0'
           let reserveXlm = '0 XLM'
+          let targetXlm = '8,000 XLM'
           let graduationProgress = 0
           let isGraduated = false
           if (record.curve_id) {
@@ -72,7 +74,10 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
                 .getCurveInfo()
               price = scaleToXlm(curve.price)
               marketCap = scaleToXlm(curve.market_cap)
-              reserveXlm = `${scaleToXlm(curve.reserve)} XLM`
+              const reserveSymbol =
+                getKnownReserveSymbol(curve.reserve_asset) ?? UNKNOWN_RESERVE_SYMBOL
+              reserveXlm = `${scaleToXlm(curve.reserve)} ${reserveSymbol}`
+              targetXlm = `8,000 ${reserveSymbol}`
               const capNum = Number(curve.cap)
               const soldNum = Number(curve.tokens_sold)
               graduationProgress =
@@ -93,7 +98,7 @@ export const useTokenStore = create<TokenStoreState>((set, get) => ({
             curveId: record.curve_id || undefined,
             description: record.description || undefined,
             reserveXlm,
-            targetXlm: '8,000 XLM',
+            targetXlm,
             graduationProgress,
             isGraduated,
           }
