@@ -104,6 +104,9 @@ pub struct TokenInfo {
 ///    registry index. The deployed token and curve contracts keep working and
 ///    holders can always sell.
 /// 3. `set_admin`: transfer the factory admin role to another existing address.
+/// 4. `set_reserve_allowed`: choose which non-default reserve assets *future*
+///    `create_token_with_reserve` launches may use. Already-deployed curves
+///    keep their reserve asset and are completely unaffected.
 ///
 /// Neither the factory admin nor the token creator can mint, burn, seize,
 /// pause, revoke, upgrade, or change fees on any already-deployed token/curve.
@@ -145,6 +148,46 @@ impl FactoryContract {
     /// Returns the default reserve asset address (XLM SAC) configured on the factory.
     pub fn get_reserve_asset(env: Env) -> Address {
         env.storage().instance().get(&"reserve_asset").unwrap()
+    }
+
+    /// Returns whether new curves may use `asset` as their reserve: true for
+    /// the factory's default reserve asset and for every asset the admin has
+    /// approved through `set_reserve_allowed`. Publicly queryable.
+    pub fn is_reserve_allowed(env: Env, asset: Address) -> bool {
+        let default_asset: Address = env.storage().instance().get(&"reserve_asset").unwrap();
+        asset == default_asset
+            || env
+                .storage()
+                .instance()
+                .has(&Self::allowed_reserve_key(&env, &asset))
+    }
+
+    /// Approves or withdraws `asset` as a reserve for future launches. Admin
+    /// only. Existing curves are unaffected, and the default reserve asset is
+    /// always allowed.
+    ///
+    /// Only approve trusted Stellar Asset Contracts. A curve calls
+    /// `transfer` on its reserve inside a trade the user has authorized, so a
+    /// malicious reserve contract could move the user's other assets.
+    pub fn set_reserve_allowed(
+        env: Env,
+        asset: Address,
+        allowed: bool,
+    ) -> Result<(), ContractError> {
+        let admin = Self::read_admin(&env);
+        admin.require_auth();
+        let key = Self::allowed_reserve_key(&env, &asset);
+        if allowed {
+            env.storage().instance().set(&key, &true);
+        } else {
+            env.storage().instance().remove(&key);
+        }
+        Self::extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "ReserveAllowedChanged"), admin, asset),
+            allowed,
+        );
+        Ok(())
     }
 
     /// Returns the current factory admin. Publicly queryable.
@@ -235,16 +278,23 @@ impl FactoryContract {
         Self::create_token_inner(env, creator, params, reserve_asset)
     }
 
-    /// Forges a new token backed by a caller-selected reserve asset (for example,
+    /// Forges a new token backed by an admin-approved reserve asset (for example,
     /// Testnet USDC SAC instead of native XLM SAC). Identical anti-rug guarantees
     /// apply: the bonding curve is the permanent token admin and the fee is
     /// immutable and hard-capped at 1%.
+    ///
+    /// Returns `ReserveNotAllowed`, deploying nothing, unless
+    /// `is_reserve_allowed(reserve_asset)` holds. Without that check a creator
+    /// could supply a malicious reserve contract that drains buyers.
     pub fn create_token_with_reserve(
         env: Env,
         creator: Address,
         params: CreateTokenParams,
         reserve_asset: Address,
     ) -> Result<(Address, Address), ContractError> {
+        if !Self::is_reserve_allowed(env.clone(), reserve_asset.clone()) {
+            return Err(ContractError::ReserveNotAllowed);
+        }
         Self::create_token_inner(env, creator, params, reserve_asset)
     }
 
@@ -400,6 +450,11 @@ impl FactoryContract {
     /// which cannot happen because every operation requires an admin.
     fn read_admin(env: &Env) -> Address {
         env.storage().instance().get(&"admin").unwrap()
+    }
+
+    /// Instance-storage key marking `asset` as an approved reserve.
+    fn allowed_reserve_key(env: &Env, asset: &Address) -> (Symbol, Address) {
+        (Symbol::new(env, "allowed_reserve"), asset.clone())
     }
 
     /// Returns a fresh deployment nonce and bumps the stored counter. The

@@ -11,6 +11,10 @@ export SOROBAN_RPC_URL="${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}"
 export SOROBAN_NETWORK_PASSPHRASE="${SOROBAN_NETWORK_PASSPHRASE:-Test SDF Network ; September 2015}"
 export SOROBAN_ACCOUNT="${SOROBAN_ACCOUNT:?SOROBAN_ACCOUNT (deployer secret key) not set}"
 
+# Native XLM and Circle testnet USDC Stellar Asset Contracts.
+XLM_SAC="${XLM_SAC:-CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC}"
+USDC_SAC="${USDC_SAC:-CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA}"
+
 echo "Building contracts..."
 ./scripts/build-contracts.sh
 
@@ -47,7 +51,18 @@ soroban contract invoke \
   -- initialize \
   --admin "$SOROBAN_ACCOUNT" \
   --token-wasm-hash "$TOKEN_WASM_HASH" \
-  --curve-wasm-hash "$CURVE_WASM_HASH"
+  --curve-wasm-hash "$CURVE_WASM_HASH" \
+  --reserve-asset "$XLM_SAC"
+
+echo "Approving USDC as a reserve asset..."
+soroban contract invoke \
+  --id "$FACTORY_ID" \
+  --rpc-url "$SOROBAN_RPC_URL" \
+  --network-passphrase "$SOROBAN_NETWORK_PASSPHRASE" \
+  --source-account "$SOROBAN_ACCOUNT" \
+  -- set_reserve_allowed \
+  --asset "$USDC_SAC" \
+  --allowed true
 
 echo "Deploying standalone Bonding Curve contract (legacy trading singleton)..."
 BONDING_CURVE_ID=$(soroban contract deploy \

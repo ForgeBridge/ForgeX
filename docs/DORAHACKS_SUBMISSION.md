@@ -45,7 +45,7 @@ ForgeX deploys a paired SEP-41 token and constant-product virtual-reserve bondin
 
 ### Known Limits
 - Unaudited, Stellar Testnet only.
-- Factory admin can update WASM hashes for *future* deployments and remove entries from the registry index (cannot affect already-deployed tokens or curves).
+- Factory admin can update WASM hashes and the approved reserve assets for *future* deployments and remove entries from the registry index (cannot affect already-deployed tokens or curves).
 - No automatic DEX graduation and no historical trade indexer yet.
 
 ---

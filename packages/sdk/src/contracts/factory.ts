@@ -1,7 +1,7 @@
 import { SorobanRpc, scValToNative, xdr } from '@stellar/stellar-sdk'
 
 import type { InvokeOptions, InvokeResult, ReadOptions, SorobanClient } from '../client'
-import { address, bytesN32, i128, structVal, u32, u64 } from '../abi'
+import { address, bool, bytesN32, i128, structVal, u32, u64 } from '../abi'
 import type { CreateTokenParams, TokenInfo } from '../types/token'
 import type { CurveParams } from '../types/curve'
 
@@ -59,8 +59,9 @@ export class FactoryClient {
   }
 
   /**
-   * Forges a token backed by a custom reserve asset SAC (e.g. Testnet USDC)
-   * instead of the factory's default native XLM SAC.
+   * Forges a token backed by an admin-approved reserve asset SAC (e.g. Testnet
+   * USDC) instead of the factory's default native XLM SAC. Fails with
+   * `ReserveNotAllowed` (contract error 10) for any other reserve.
    */
   async createTokenWithReserve(
     creator: string,
@@ -87,6 +88,27 @@ export class FactoryClient {
   async getReserveAsset(options: ReadOptions = {}): Promise<string> {
     const retval = await this.read('get_reserve_asset', [], options)
     return retval ? String(scValToNative(retval)) : ''
+  }
+
+  /** Whether new launches may use `asset` as their reserve. */
+  async isReserveAllowed(asset: string, options: ReadOptions = {}): Promise<boolean> {
+    const retval = await this.read('is_reserve_allowed', [address(asset)], options)
+    return retval ? Boolean(scValToNative(retval)) : false
+  }
+
+  /** Approves or withdraws a reserve asset for future launches. Admin only. */
+  async setReserveAllowed(
+    asset: string,
+    allowed: boolean,
+    options: InvokeOptions,
+  ): Promise<InvokeResult> {
+    const result = await this.invoke(
+      'set_reserve_allowed',
+      [address(asset), bool(allowed)],
+      options,
+    )
+    this.assertSuccess(result, 'set_reserve_allowed')
+    return result
   }
 
   async getAllTokens(options: ReadOptions = {}): Promise<TokenInfo[]> {

@@ -17,6 +17,8 @@ export interface CreatorGuaranteesProps {
   adminFeesFormatted?: string
   /** Reserve asset symbol (e.g., "XLM" or "USDC"). */
   reserveSymbol?: string
+  /** False when the reserve is an unrecognised contract; withholds the verified badge. */
+  isReserveKnown?: boolean
   /** Heading size variant: "hero" on Home, "market" on Token page. */
   size?: 'hero' | 'market'
 }
@@ -29,6 +31,7 @@ export function CreatorGuarantees({
   reserveFormatted,
   adminFeesFormatted,
   reserveSymbol = 'XLM',
+  isReserveKnown = true,
   size = 'hero',
 }: CreatorGuaranteesProps) {
   const tokenExplorerUrl = `https://stellar.expert/explorer/testnet/contract/${tokenId || FACTORY_CONTRACT_ID}`
@@ -44,6 +47,8 @@ export function CreatorGuarantees({
   const isTokenPage = Boolean(tokenId && curveId && tokenAdmin)
   const adminIsCurve = isTokenPage && tokenAdmin === curveId
 
+  const isVerified = adminIsCurve && isReserveKnown
+
   const strikeSize =
     size === 'hero'
       ? 'text-[26px] sm:text-[32px]'
@@ -58,12 +63,16 @@ export function CreatorGuarantees({
         {isTokenPage && (
           <span
             className={`text-xs font-mono font-bold px-2 py-0.5 border-2 ${
-              adminIsCurve
+              isVerified
                 ? 'border-foreground bg-card text-foreground'
                 : 'border-destructive bg-destructive text-destructive-foreground'
             }`}
           >
-            {adminIsCurve ? 'Verified on-chain' : 'Warning: External admin'}
+            {isVerified
+              ? 'Verified on-chain'
+              : adminIsCurve
+                ? 'Warning: Unknown reserve'
+                : 'Warning: External admin'}
           </span>
         )}
       </div>

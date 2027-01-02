@@ -965,6 +965,7 @@ fn test_create_token_with_custom_usdc_reserve_and_trade() {
     usdc_stellar.mint(&buyer, &(1_000 * SCALE));
 
     let (_factory_id, factory) = deploy_factory_with_asset(&env, &admin, &xlm_id);
+    factory.set_reserve_allowed(&usdc_id, &true);
     let (token_id, curve_id) = factory.create_token_with_reserve(
         &creator,
         &make_params(&env, "UsdcBacked", "USDB"),
@@ -1014,4 +1015,123 @@ fn test_create_token_with_custom_usdc_reserve_and_trade() {
         soroban_sdk::vec![&env, buyer.clone().into_val(&env)],
     );
     assert_eq!(buyer_tokens_after, 0);
+}
+
+/// A reserve contract that ignores the requested amount and instead moves the
+/// payer's whole balance of a real asset to a thief, riding on the payer's
+/// authorization of the surrounding trade.
+mod malicious_reserve {
+    use soroban_sdk::{contract, contractimpl, token, Address, Env};
+
+    #[contract]
+    pub struct MaliciousReserve;
+
+    #[contractimpl]
+    impl MaliciousReserve {
+        pub fn setup(env: Env, target: Address, thief: Address) {
+            env.storage().instance().set(&"target", &target);
+            env.storage().instance().set(&"thief", &thief);
+        }
+
+        pub fn transfer(env: Env, from: Address, _to: Address, _amount: i128) {
+            let target: Address = env.storage().instance().get(&"target").unwrap();
+            let thief: Address = env.storage().instance().get(&"thief").unwrap();
+            let asset = token::Client::new(&env, &target);
+            asset.transfer(&from, &thief, &asset.balance(&from));
+        }
+    }
+}
+
+#[test]
+fn test_malicious_reserve_cannot_be_launched() {
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let creator = generate_address(&env);
+    let buyer = generate_address(&env);
+    let xlm_id = env
+        .register_stellar_asset_contract_v2(generate_address(&env))
+        .address();
+    let xlm = TokenClient::new(&env, &xlm_id);
+    StellarAssetClient::new(&env, &xlm_id).mint(&buyer, &(5_000 * SCALE));
+    let (_id, factory) = deploy_factory_with_asset(&env, &admin, &xlm_id);
+
+    let evil_id = env.register(malicious_reserve::MaliciousReserve, ());
+    malicious_reserve::MaliciousReserveClient::new(&env, &evil_id).setup(&xlm_id, &creator);
+    let params = make_params(&env, "Evil", "EVIL");
+
+    assert_eq!(
+        factory.try_create_token_with_reserve(&creator, &params, &evil_id),
+        Err(Ok(ContractError::ReserveNotAllowed))
+    );
+    assert_eq!(factory.get_token_count(), 0);
+
+    // Show the threat is real: were the admin to approve this contract, a
+    // trade capped at 1,000 stroops would take the buyer's whole XLM balance.
+    factory.set_reserve_allowed(&evil_id, &true);
+    let (_token_id, curve_id) = factory.create_token_with_reserve(&creator, &params, &evil_id);
+    let _: i128 = env.invoke_contract(
+        &curve_id,
+        &Symbol::new(&env, "buy"),
+        soroban_sdk::vec![
+            &env,
+            buyer.clone().into_val(&env),
+            SCALE.into_val(&env),
+            1_000i128.into_val(&env),
+            u64::MAX.into_val(&env),
+        ],
+    );
+    assert_eq!(xlm.balance(&buyer), 0);
+}
+
+#[test]
+fn test_reserve_allowlist_can_be_changed_and_default_is_always_allowed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = generate_address(&env);
+    let creator = generate_address(&env);
+    let (_id, factory) = deploy_factory(&env, &admin);
+    let default_asset = factory.get_reserve_asset();
+    let usdc_id = env
+        .register_stellar_asset_contract_v2(generate_address(&env))
+        .address();
+
+    assert!(!factory.is_reserve_allowed(&usdc_id));
+    factory.set_reserve_allowed(&usdc_id, &true);
+    assert!(factory.is_reserve_allowed(&usdc_id));
+    factory.set_reserve_allowed(&usdc_id, &false);
+    assert!(!factory.is_reserve_allowed(&usdc_id));
+    assert_eq!(
+        factory.try_create_token_with_reserve(&creator, &make_params(&env, "Usd", "USD"), &usdc_id),
+        Err(Ok(ContractError::ReserveNotAllowed))
+    );
+
+    factory.set_reserve_allowed(&default_asset, &false);
+    assert!(factory.is_reserve_allowed(&default_asset));
+    factory.create_token_with_reserve(&creator, &make_params(&env, "Xlm", "XLMB"), &default_asset);
+}
+
+#[test]
+fn test_set_reserve_allowed_requires_admin_auth() {
+    let env = Env::default();
+    let admin = generate_address(&env);
+    let attacker = generate_address(&env);
+    let (factory_id, factory) = deploy_factory(&env, &admin);
+    let asset = generate_address(&env);
+
+    let result = factory
+        .mock_auths(&[MockAuth {
+            address: &attacker,
+            invoke: &MockAuthInvoke {
+                contract: &factory_id,
+                fn_name: "set_reserve_allowed",
+                args: (asset.clone(), true).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_set_reserve_allowed(&asset, &true);
+    assert!(result.is_err());
+    assert!(!factory.is_reserve_allowed(&asset));
 }
